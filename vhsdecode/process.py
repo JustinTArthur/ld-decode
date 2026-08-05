@@ -876,6 +876,7 @@ class VHSRFDecode(ldd.RFDecode):
             chroma_bpf_lower=self.DecoderParams.get("chroma_bpf_lower", 60000),
             conversion_lo_freq=self.DecoderParams.get("chroma_conversion_lo", None),
             carrier_mult=self.DecoderParams.get("chroma_carrier_mult", None),
+            fm_audio_lo_freq=self.DecoderParams.get("fm_audio_channel_0_freq", None),
         )
 
         self.Filters["FVideoBurst"] = (

@@ -28,7 +28,9 @@ class ChromaAFC:
         chroma_bpf_lower=60000,
         conversion_lo_freq=None,
         carrier_mult=None,
+        fm_audio_lo_freq=None,
     ):
+        self._fm_audio_lo_freq = fm_audio_lo_freq
         self.tape_format = tape_format
         self.fv = sys_params["FPS"] * 2
         self.fh = sys_params["FPS"] * sys_params["frame_lines"]
@@ -574,10 +576,22 @@ class ChromaAFC:
     # luma FM area.
     # Note: order will be doubled since we use filtfilt.
     def get_secam_under_bandpass(self):
+        # Take-off matched to the method 1 recorded occupancy (IEC 60774-1
+        # annex E): the record chain's post-countdown band-pass puts its
+        # lower -3 dB corner at 980 kHz, so nothing below that is chroma.
+        # Rejecting it steeply keeps luma-FM sideband splatter and head
+        # noise out of the phase measurement, where the x4 multiplication
+        # would scale the phase error it causes. The record filter's upper
+        # skirt tapers gently (recorded sidebands reach past 1.3 MHz), so
+        # keep the top wide, stopping short of the FM audio carrier when
+        # the format places one above the block.
+        upper = 1320e3
+        if self._fm_audio_lo_freq:
+            upper = min(upper, self._fm_audio_lo_freq - 80e3)
         freq_hz_half = self.true_samp_rate / 2
         return sps.butter(
             3,
-            [550e3 / freq_hz_half, 1300e3 / freq_hz_half],
+            [960e3 / freq_hz_half, upper / freq_hz_half],
             btype="bandpass",
             output="sos",
         )

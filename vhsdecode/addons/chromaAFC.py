@@ -1,4 +1,9 @@
 from vhsdecode import utils
+import os
+
+
+def _ab_env(name, default):
+    return float(os.environ.get(name, default))
 import numpy as np
 import scipy.signal as sps
 from scipy.fftpack import fft, fftfreq
@@ -508,8 +513,9 @@ class ChromaAFC:
         return sps.butter(
             self._chroma_bandpass_order,
             [
-                self._chroma_bpf_lower / freq_hz_half,
-                self.cc_freq_mhz * 1e6 * self.bpf_under_ratio / freq_hz_half,
+                _ab_env("CHD_AB_TAKEOFF_LO", self._chroma_bpf_lower) / freq_hz_half,
+                _ab_env("CHD_AB_TAKEOFF_HI",
+                        self.cc_freq_mhz * 1e6 * self.bpf_under_ratio) / freq_hz_half,
             ],
             btype="bandpass",
             output="sos",
@@ -546,8 +552,8 @@ class ChromaAFC:
                 center = (self.conversion_lo - self.color_under) / 1e6
             else:
                 center = self.color_under * self.carrier_mult / 1e6
-            band_low = center - 0.67
-            band_high = center + 0.55
+            band_low = center - _ab_env("CHD_AB_FINAL_BOT", 0.67)
+            band_high = center + _ab_env("CHD_AB_FINAL_TOP", 0.55)
         elif color_under_format:
             band_low = self.fsc_mhz - (self.color_under / 1e6) * 0.9
             band_high = self.fsc_mhz + (self.color_under / 1e6) * 0.75
@@ -591,7 +597,8 @@ class ChromaAFC:
         freq_hz_half = self.true_samp_rate / 2
         return sps.butter(
             3,
-            [960e3 / freq_hz_half, upper / freq_hz_half],
+            [_ab_env("CHD_AB_UNDER_LO", 960e3) / freq_hz_half,
+             _ab_env("CHD_AB_UNDER_HI", upper) / freq_hz_half],
             btype="bandpass",
             output="sos",
         )

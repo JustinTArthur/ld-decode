@@ -1,4 +1,5 @@
 import math
+import os
 import numpy as np
 import lddecode.utils as lddu
 import lddecode.core as ldd
@@ -1352,6 +1353,41 @@ def upconvert_secam_method1(
     """
     filtered = sosfiltfilt_rust(under_bpf, chroma)
 
+    # Optional receiver-style cloche weighting on the under band before the
+    # phase extraction: attenuates off-carrier energy (luma-FM splatter) the
+    # way a hardware lowband bell block does. CHD_AB_UNDER_CLOCHE is the
+    # exponent on the BT.470 inverse-bell magnitude mapped to the counted-down
+    # block (1.0 = full receiver depth, 0.5 = ~half depth in dB).
+    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0))
+    if cloche_exp > 0:
+        f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", 1082031.25))
+        n_cl = sps_fft.next_fast_len(len(filtered))
+        spec = np.fft.rfft(filtered, n=n_cl)
+        fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)
+        Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
+        g = np.abs((1 + 1.26j * Fu) / (1 + 16j * Fu)) ** cloche_exp
+        floor_db = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_DB", 0))
+        if floor_db > 0:
+            g = np.maximum(g, 10.0 ** (-floor_db / 20.0))
+        if os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"):
+            # Minimum-phase realization of the same magnitude via the
+            # cepstral method: phase is the Hilbert transform of ln|g|,
+            # so magnitude and phase form the causal pair a real network
+            # would have (no symmetric pre-ring, no zero-phase index
+            # compression mismatch).
+            lnmag = np.concatenate([np.log(np.maximum(g, 1e-6)),
+                                    np.log(np.maximum(g, 1e-6))[-2:0:-1]])
+            nfull = len(lnmag)
+            cep = np.fft.ifft(lnmag).real
+            lift = np.zeros(nfull)
+            lift[0] = 1.0
+            lift[1:nfull // 2] = 2.0
+            lift[nfull // 2] = 1.0
+            hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+            filtered = np.fft.irfft(spec * hmp, n=n_cl)[: len(filtered)]
+        else:
+            filtered = np.fft.irfft(spec * g, n=n_cl)[: len(filtered)]
+
     # Analytic signal over the whole field so short-window edge effects don't
     # bias the phase.
     n_fft = sps_fft.next_fast_len(len(filtered))
@@ -1373,12 +1409,62 @@ def upconvert_secam_method1(
     # instantaneous frequency and reintegrating keeps the carrier segment
     # smooth: clipped spans become constant-frequency stretches.
     f_under = np.gradient(phase) * (samp_rate / (2.0 * np.pi))
-    np.clip(
-        f_under,
-        SECAM_FOB / 4 - 350e3 / 4,
-        SECAM_FOR / 4 + 350e3 / 4,
-        out=f_under,
-    )
+    if not os.environ.get("CHD_AB_NO_IF_CLAMP"):
+        np.clip(
+            f_under,
+            SECAM_FOB / 4 - 350e3 / 4,
+            SECAM_FOR / 4 + 350e3 / 4,
+            out=f_under,
+        )
+    # Optional envelope-gated excision: additive interference (luma-FM
+    # sideband splatter around picture edges) rides on the carrier and shows
+    # up as envelope ripple/dips against the local baseline. Where the
+    # envelope deviates by more than CHD_AB_EXCISE (fractional), the phase
+    # track is untrustworthy: bridge instantaneous frequency across the span
+    # instead of multiplying the corrupted phase by 4.
+    excise_thr = float(os.environ.get("CHD_AB_EXCISE", 0))
+    probe_k = float(os.environ.get("CHD_AB_EXCISE_PROBE", 0))
+    if excise_thr > 0 or probe_k > 0:
+        from scipy.ndimage import uniform_filter1d
+        if probe_k > 0:
+            # Probe band below the colour-under block: chroma never lives
+            # at 0.55-0.85 MHz, so energy there is luma-FM splatter (or a
+            # dropout) by construction. Burst = probe envelope above
+            # probe_k x its own 2-line baseline.
+            nyq = samp_rate / 2
+            probe_sos = sps.butter(3, [550e3 / nyq, 850e3 / nyq],
+                                   btype="bandpass", output="sos")
+            probe = sps.sosfiltfilt(probe_sos, chroma)
+            p_env = uniform_filter1d(np.abs(probe),
+                                     int(1e-6 * samp_rate), mode="nearest")
+            base_len = int(2 * samp_rate / 15625.0)
+            p_base = uniform_filter1d(p_env, base_len, mode="nearest")
+            bad = p_env > probe_k * np.maximum(p_base, 1e-9)
+        else:
+            base_len = int(2 * samp_rate / 15625.0)
+            env_base = uniform_filter1d(envelope, base_len, mode="nearest")
+            ratio = envelope / np.maximum(env_base, 1e-9)
+            bad = np.abs(ratio - 1.0) > excise_thr
+        dil = int(float(os.environ.get("CHD_AB_EXCISE_DILATE_US", 0.8))
+                  * 1e-6 * samp_rate)
+        if dil > 0:
+            bad = uniform_filter1d(bad.astype(np.float64), 2 * dil + 1) > 1e-9
+        # Long flagged runs are noise regions or dropouts, not splatter
+        # bursts: bridging them invents hue, so leave them alone.
+        max_span = int(float(os.environ.get("CHD_AB_EXCISE_MAX_US", 3.0))
+                       * 1e-6 * samp_rate)
+        edges = np.flatnonzero(np.diff(bad.astype(np.int8)))
+        run_start = 0 if not bad[0] else None
+        starts = list(edges[::2] + 1) if not bad[0] else [0] + list(edges[1::2] + 1)
+        ends = list(edges[1::2] + 1) if not bad[0] else list(edges[::2] + 1)
+        for a, b in zip(starts, ends):
+            if b - a > max_span:
+                bad[a:b] = False
+        good = ~bad
+        if bad.any() and good.any():
+            idx = np.arange(len(f_under), dtype=np.float64)
+            f_under[bad] = np.interp(idx[bad], idx[good], f_under[good])
+
     phase = np.cumsum(f_under) * (2.0 * np.pi / samp_rate)
 
     # Restored instantaneous frequency for the bell shaping. Central
@@ -1386,7 +1472,7 @@ def upconvert_secam_method1(
     # from ending up as amplitude noise; the bell curve itself is smooth so
     # this doesn't blunt legitimate deviation.
     inst_freq = np.gradient(phase) * (carrier_mult * samp_rate / (2 * np.pi))
-    smooth_len = 9
+    smooth_len = int(float(os.environ.get("CHD_AB_SMOOTH", 9)))
     inst_freq = np.convolve(
         inst_freq, np.full(smooth_len, 1.0 / smooth_len), mode="same"
     )
@@ -1408,11 +1494,25 @@ def upconvert_secam_method1(
     # splatter.
     env_med = np.median(envelope)
     if env_med > 0:
-        limited = np.minimum(envelope / env_med, 1.25)
+        limited = np.minimum(envelope / env_med,
+                             float(os.environ.get("CHD_AB_ENV_CAP", 1.25)))
     else:
         limited = np.zeros_like(envelope)
 
     restored = rest_amplitude * gain * limited * np.cos(carrier_mult * phase)
+    if os.environ.get("CHD_AB_BELL_NETWORK_PHASE"):
+        n_ph = sps_fft.next_fast_len(len(restored))
+        spec = np.fft.rfft(restored, n=n_ph)
+        fax = np.fft.rfftfreq(n_ph, 1.0 / samp_rate)
+        Fb = np.where(fax > 0,
+                      fax / SECAM_BELL_F0 - SECAM_BELL_F0 / np.maximum(fax, 1.0),
+                      0.0)
+        hb = (1 + 16j * Fb) / (1 + 1.26j * Fb)
+        hb = hb / np.abs(hb)
+        bp_exp = float(os.environ.get("CHD_AB_BELL_NETWORK_PHASE", 1) or 1)
+        if bp_exp != 1.0:
+            hb = np.exp(1j * np.angle(hb) * bp_exp)
+        restored = np.fft.irfft(spec * hb, n=n_ph)[: len(restored)]
     if return_envelope:
         return restored, inst_freq, envelope
     return restored, inst_freq

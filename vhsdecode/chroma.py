@@ -1429,6 +1429,20 @@ def upconvert_secam_method1(
             lift[1:nfull // 2] = 2.0
             lift[nfull // 2] = 1.0
             hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+            adv_env = os.environ.get("CHD_AB_UNDER_CLOCHE_ADVANCE_US", "auto")
+            if adv_env == "auto":
+                # cancel the bulk group delay: mean GD of the constructed
+                # filter over the deviation corridor, so it adapts to
+                # whatever magnitude the other knobs sculpted
+                ph_mp = np.unwrap(np.angle(hmp))
+                dfreq = fax[1] - fax[0]
+                tau = -np.gradient(ph_mp) / (2.0 * np.pi * dfreq)
+                sel = (fax >= 975e3) & (fax <= 1189.0625e3)
+                adv_s = float(np.mean(tau[sel]))
+            else:
+                adv_s = float(adv_env) * 1e-6
+            if adv_s != 0.0:
+                hmp = hmp * np.exp(2j * np.pi * fax * adv_s)
             filtered = np.fft.irfft(spec * hmp, n=n_cl)[: len(filtered)]
         else:
             filtered = np.fft.irfft(spec * g, n=n_cl)[: len(filtered)]
@@ -1535,7 +1549,8 @@ def upconvert_secam_method1(
     # Keep the gain lookup inside the legal carrier excursion (BT.470:
     # 3.900 to 4.756 MHz) so noise and carrier switch transients don't get
     # boosted by the bell skirts.
-    np.clip(inst_freq, 3.9e6, 4.756e6, out=inst_freq)
+    if not os.environ.get("CHD_AB_NO_GAIN_CLAMP"):
+        np.clip(inst_freq, 3.9e6, 4.756e6, out=inst_freq)
     gain = secam_bell_gain(inst_freq)
 
     # Scale by the normalized under-carrier envelope (capped just above

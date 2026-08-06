@@ -1391,7 +1391,7 @@ def upconvert_secam_method1(
     # block (1.0 = full receiver depth, 0.5 = ~half depth in dB).
     cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0))
     if cloche_exp > 0:
-        f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", 1082031.25))
+        f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
         n_cl = sps_fft.next_fast_len(len(filtered))
         spec = np.fft.rfft(filtered, n=n_cl)
         fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)

@@ -953,7 +953,11 @@ class VHSRFDecode(ldd.RFDecode):
         if self._chroma_afc.carrier_mult is not None:
             # SECAM method 1: post-TBC band-pass around the under carriers
             # ahead of the x4 phase multiplication.
-            self.Filters["FSecamUnder"] = self._chroma_afc.get_secam_under_bandpass()
+            _secam_under_cascade = self._chroma_afc.get_secam_under_bandpass_cascade()
+            self.Filters["FSecamUnder"] = (
+                _secam_under_cascade if _secam_under_cascade is not None
+                else self._chroma_afc.get_secam_under_bandpass()
+            )
             # Porch carrier pair sanity check over the first fields, to catch
             # tapes that were actually recorded with the ME-SECAM method.
             self.secam_method_diag = {

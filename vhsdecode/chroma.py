@@ -1351,7 +1351,38 @@ def upconvert_secam_method1(
     band-passed under-carrier envelope is returned as a third element (used
     by regenerate_secam_blanking for local amplitude matching).
     """
-    filtered = sosfiltfilt_rust(under_bpf, chroma)
+    mask_spec = os.environ.get("CHD_AB_UNDER_MASK")
+    if mask_spec:
+        # FFT-domain trapezoid: flat top with independently shaped skirts.
+        # Spec: flatlo,flathi,db3lo,db3hi,footlo,foothi in MHz. Each skirt
+        # is a cosine taper raised to the power that puts its -3 dB point
+        # where specified, so both the flat span and the -3 dB span of the
+        # JVC BPF-2 sketch can be matched directly.
+        flatlo, flathi, db3lo, db3hi, footlo, foothi = (
+            float(v) * 1e6 for v in mask_spec.split(","))
+        n_m = sps_fft.next_fast_len(len(chroma))
+        fax_m = np.fft.rfftfreq(n_m, 1.0 / samp_rate)
+        g_m = np.ones_like(fax_m)
+        def _skirt(t3):
+            base = 0.5 + 0.5 * np.cos(np.pi * np.clip(t3, 0.0, 1.0))
+            return base
+        # low skirt
+        t = (flatlo - fax_m) / max(flatlo - footlo, 1.0)
+        t3 = (flatlo - db3lo) / max(flatlo - footlo, 1.0)
+        alpha = np.log(0.7071) / np.log(0.5 + 0.5 * np.cos(np.pi * t3))
+        lo_g = _skirt(t) ** alpha
+        g_m = np.where(fax_m < flatlo, lo_g, g_m)
+        # high skirt
+        t = (fax_m - flathi) / max(foothi - flathi, 1.0)
+        t3 = (db3hi - flathi) / max(foothi - flathi, 1.0)
+        alpha = np.log(0.7071) / np.log(0.5 + 0.5 * np.cos(np.pi * t3))
+        hi_g = _skirt(t) ** alpha
+        g_m = np.where(fax_m > flathi, hi_g, g_m)
+        g_m = np.where((fax_m <= footlo) | (fax_m >= foothi), 0.0, g_m)
+        filtered = np.fft.irfft(np.fft.rfft(chroma, n=n_m) * g_m,
+                                n=n_m)[: len(chroma)]
+    else:
+        filtered = sosfiltfilt_rust(under_bpf, chroma)
 
     # Optional receiver-style cloche weighting on the under band before the
     # phase extraction: attenuates off-carrier energy (luma-FM splatter) the
@@ -1364,11 +1395,25 @@ def upconvert_secam_method1(
         n_cl = sps_fft.next_fast_len(len(filtered))
         spec = np.fft.rfft(filtered, n=n_cl)
         fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)
-        Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
+        dz = float(os.environ.get("CHD_AB_UNDER_CLOCHE_DEADZONE_KHZ", 0)) * 1e3
+        if dz > 0:
+            # Flat within the dead zone around centre (where flat-field
+            # parked deviations live), normal slope beyond: rejects the
+            # further-out splatter beats without compressing modulation
+            # index on low-saturation content.
+            eff = np.maximum(np.abs(fax - f0u) - dz, 0.0)
+            Fu = 2.0 * eff / f0u
+        else:
+            Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
         g = np.abs((1 + 1.26j * Fu) / (1 + 16j * Fu)) ** cloche_exp
         floor_db = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_DB", 0))
         if floor_db > 0:
             g = np.maximum(g, 10.0 ** (-floor_db / 20.0))
+        floor_lo = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_LO_DB", 0))
+        if floor_lo > 0:
+            # shallower floor below centre: saturated reds and yellows park
+            # the carrier at the low end of the corridor
+            g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
         if os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"):
             # Minimum-phase realization of the same magnitude via the
             # cepstral method: phase is the Hilbert transform of ln|g|,
@@ -1465,6 +1510,17 @@ def upconvert_secam_method1(
             idx = np.arange(len(f_under), dtype=np.float64)
             f_under[bad] = np.interp(idx[bad], idx[good], f_under[good])
 
+    # Deviation-bandwidth limit before reintegration: the software
+    # equivalent of a PLL demodulator's loop filter (Stuivenwold's TDA
+    # decoder). Legitimate chroma baseband is <= ~325 kHz at the under
+    # domain, so a low-pass here rejects faster splatter-driven phase
+    # wiggles that an instantaneous discriminator tracks freely.
+    flp = float(os.environ.get("CHD_AB_UNDER_DEV_LP", 0))
+    if flp > 0:
+        dev_sos = sps.butter(3, flp / (samp_rate / 2), btype="lowpass",
+                             output="sos")
+        f_under = sps.sosfiltfilt(dev_sos, f_under)
+
     phase = np.cumsum(f_under) * (2.0 * np.pi / samp_rate)
 
     # Restored instantaneous frequency for the bell shaping. Central
@@ -1499,7 +1555,21 @@ def upconvert_secam_method1(
     else:
         limited = np.zeros_like(envelope)
 
-    restored = rest_amplitude * gain * limited * np.cos(carrier_mult * phase)
+    if os.environ.get("CHD_AB_ANTIBELL_NETWORK"):
+        # JVC playback-style anti-bell as a true LTI network (magnitude and
+        # phase of the standard rational function) instead of the
+        # quasi-static amplitude law.
+        restored = rest_amplitude * limited * np.cos(carrier_mult * phase)
+        n_ab = sps_fft.next_fast_len(len(restored))
+        spec_ab = np.fft.rfft(restored, n=n_ab)
+        fax_ab = np.fft.rfftfreq(n_ab, 1.0 / samp_rate)
+        Fb_ab = np.where(fax_ab > 0,
+                         fax_ab / SECAM_BELL_F0 - SECAM_BELL_F0 / np.maximum(fax_ab, 1.0),
+                         0.0)
+        hb_ab = (1 + 16j * Fb_ab) / (1 + 1.26j * Fb_ab)
+        restored = np.fft.irfft(spec_ab * hb_ab, n=n_ab)[: len(restored)]
+    else:
+        restored = rest_amplitude * gain * limited * np.cos(carrier_mult * phase)
     if os.environ.get("CHD_AB_BELL_NETWORK_PHASE"):
         n_ph = sps_fft.next_fast_len(len(restored))
         spec = np.fft.rfft(restored, n=n_ph)

@@ -603,6 +603,24 @@ class ChromaAFC:
             output="sos",
         )
 
+    def get_secam_under_bandpass_cascade(self):
+        # Slope-asymmetric variant mirroring the record BPF-2 sketch: steep
+        # low skirt (nothing recorded below the corridor), gentle top
+        # (recorded sidebands taper gradually). Separate HP/LP orders.
+        import numpy as _np
+        freq_hz_half = self.true_samp_rate / 2
+        hp_order = int(_ab_env("CHD_AB_UNDER_HP_ORDER", 0))
+        lp_order = int(_ab_env("CHD_AB_UNDER_LP_ORDER", 0))
+        if hp_order <= 0 or lp_order <= 0:
+            return None
+        hp = sps.butter(hp_order,
+                        _ab_env("CHD_AB_UNDER_LO", 960e3) / freq_hz_half,
+                        btype="highpass", output="sos")
+        lp = sps.butter(lp_order,
+                        _ab_env("CHD_AB_UNDER_HI", 1320e3) / freq_hz_half,
+                        btype="lowpass", output="sos")
+        return _np.vstack([hp, lp])
+
     # def get_chroma_bandpass_final_fft(self, block_len):
     #    color_under_mhz = self.color_under / 1e6
     #    return compute_video_filters.gen_bpf_supergauss(

@@ -378,6 +378,73 @@ class TestSECAMMethod1Upconversion:
         np.testing.assert_allclose(np.median(edge_odd), FOR, atol=8000)
         np.testing.assert_allclose(np.median(edge_even), FOB, atol=8000)
 
+    def test_output_blanking_resynthesis(self):
+        from vhsdecode.chroma import (
+            resynthesize_secam_blanking_output,
+            secam_bell_gain,
+        )
+
+        sys_params, rf_params = _get_m1_params()
+        afc = _make_m1_afc(sys_params, rf_params)
+        outlinelen = sys_params["outlinelen"]
+        true_rate = afc.true_samp_rate
+        rest_amplitude = 5000.0 * np.sqrt(2.0)
+
+        # Restored-domain signal: per-line rest carrier on the bell curve
+        # (foB on even lines, foR on odd), deviated +-150 kHz in the middle
+        # of active video, with the whole blanking interval polluted by an
+        # off-frequency tone at an odd amplitude - the kind of residue the
+        # bell stages ring back into the porch.
+        porch_end = int(10.3e-6 * true_rate)
+        blank_start = outlinelen - int(0.85e-6 * true_rate)
+        n = LINES * outlinelen
+        t = np.arange(n) / true_rate
+        f_prof = np.empty(n)
+        for line in range(LINES):
+            rest = FOR if line % 2 else FOB
+            seg = slice(line * outlinelen, (line + 1) * outlinelen)
+            f_prof[seg] = rest
+            a = line * outlinelen + int(25e-6 * true_rate)
+            b = line * outlinelen + int(40e-6 * true_rate)
+            f_prof[a:b] = rest + (150e3 if line % 2 else -150e3)
+        phase = 2 * np.pi * np.cumsum(f_prof) / true_rate
+        amp = rest_amplitude * secam_bell_gain(f_prof)
+        sig = amp * np.cos(phase)
+        junk = 0.6 * rest_amplitude * np.sin(2 * np.pi * 3.95e6 * t + 1.0)
+        for line in range(LINES - 1):
+            s = line * outlinelen + blank_start
+            e = (line + 1) * outlinelen + porch_end
+            sig[s:e] = junk[s:e]
+
+        out = resynthesize_secam_blanking_output(
+            sig.copy(), true_rate, LINES, outlinelen, blank_start, porch_end,
+            16, False, rest_amplitude,
+        )
+
+        analytic = sps.hilbert(out)
+        f_inst = np.diff(np.unwrap(np.angle(analytic))) * true_rate / (2 * np.pi)
+        env = np.abs(analytic)
+        porch_meas_start = int(6.6e-6 * true_rate)
+        porch_odd, porch_even, amp_err, seam_click = [], [], [], []
+        for line in range(30, LINES - 30):
+            rest = FOR if line % 2 else FOB
+            s = line * outlinelen + porch_meas_start
+            e = line * outlinelen + porch_end - 10
+            (porch_odd if line % 2 else porch_even).append(np.median(f_inst[s:e]))
+            # porch amplitude must sit on the bell curve at the rest carrier
+            amp_err.append(np.median(env[s:e]) / (rest_amplitude * secam_bell_gain(rest)) - 1)
+            # no click at the phase-closed handover into active video: the
+            # instantaneous frequency just after porch_end must be the
+            # carrier, not a phase-step spike
+            h = line * outlinelen + porch_end
+            seam_click.append(np.max(np.abs(f_inst[h - 2 : h + 6] - rest)))
+        np.testing.assert_allclose(np.median(porch_odd), FOR, atol=1000)
+        np.testing.assert_allclose(np.median(porch_even), FOB, atol=1000)
+        assert np.max(np.abs(np.array(porch_odd) - FOR)) < 5000
+        assert np.max(np.abs(np.array(porch_even) - FOB)) < 5000
+        assert np.max(np.abs(amp_err)) < 0.1
+        assert np.median(seam_click) < 30e3
+
     def test_alternation_fit_rejects_nonalternating(self):
         from vhsdecode.chroma import (
             fit_secam_line_alternation,

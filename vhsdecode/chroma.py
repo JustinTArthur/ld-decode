@@ -1704,7 +1704,7 @@ class SecamParityFlywheel:
         return None, "unlocked"
 
 
-def _measure_under_carrier(chroma, samp_rate, start, length, f_rot):
+def _measure_under_carrier(chroma, samp_rate, start, length, f_rot, max_df=130e3):
     """Narrowband frequency/phase estimate of the colour-under carrier over
     chroma[start:start+length] by correlation against a rotor at f_rot.
 
@@ -1720,16 +1720,25 @@ def _measure_under_carrier(chroma, samp_rate, start, length, f_rot):
         return None
     t_abs = np.arange(start, start + length)
     xz = x * np.exp(-2j * np.pi * (f_rot / samp_rate) * t_abs)
-    z1 = np.sum(xz[: length // 2])
-    z2 = np.sum(xz[length // 2 :])
+    # Hann-window each half: the real input's image term (at 2*f_rot) does
+    # not cancel over a short rectangular window and leaves a phase error
+    # of ~1/length rad, which becomes a click at a phase-closed splice (x4
+    # after the colour-under restoration). Per-half windows keep each
+    # half's centroid at its own middle, so the frequency estimate from the
+    # two halves' phase difference is unbiased.
+    half = length // 2
+    w = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(half) + 0.5) / half)
+    z1 = np.sum(xz[:half] * w)
+    z2 = np.sum(xz[half : 2 * half] * w)
     zf = z1 + z2
     if np.abs(z1) == 0 or np.abs(z2) == 0 or np.abs(zf) == 0:
         return None
     dphi = np.angle(z2 * np.conj(z1))
     df = dphi / (2 * np.pi * (length / 2) / samp_rate)
     # Keep runaway estimates (no real carrier in the window) inside the
-    # format's legal deviation.
-    df = np.clip(df, -130e3, 130e3)
+    # format's legal deviation (colour-under domain by default; callers in
+    # the restored 4.3 MHz domain pass the x4 figure).
+    df = np.clip(df, -max_df, max_df)
     freq = f_rot + df
     t_mid = start + (length - 1) / 2.0
     phase_mid = np.angle(zf)
@@ -1937,6 +1946,139 @@ def regenerate_secam_blanking(
     return cleaned
 
 
+def resynthesize_secam_blanking_output(
+    uphet,
+    samp_rate,
+    linesout,
+    outwidth,
+    blank_start_px,
+    porch_end_px,
+    first_line,
+    dr_on_even,
+    rest_amplitude,
+):
+    """Re-synthesize each line's blanking interval in the RESTORED 4.3 MHz
+    chroma signal, after every filter in the chain has run.
+
+    regenerate_secam_blanking cleans the blanking in the colour-under domain
+    before the restoration pass, which is the right place to keep the
+    divider transient out of the zero-phase band-passes. But any dispersive
+    or narrowband element that runs after it - the lowband cloche weighting
+    (impulse response >10 us at its ~+-25 kHz width), its min-phase
+    realization and time advance, the anti-bell network's HF emphasis - rings
+    the synth-to-content handover and whatever residual blanking energy is
+    left back into the back porch. Downstream decoders calibrate their
+    discriminator zeros (full-field tint) and line identification (D'R/D'B
+    flips) from exactly that window, so the emitted porch has to be pristine
+    regardless of how the bells are configured. This pass rewrites the same
+    interval one last time with a phase-closed undeviated rest carrier at the
+    restored frequency: ramp from the measured outgoing carrier to the
+    outgoing line's rest over the front porch, step to the incoming rest over
+    the sync tip, hold through the back porch, hard phase-closed handover at
+    `porch_end_px` (the same design, and the same reasons for it, as the
+    colour-under version; see there). The phase closure is x1 here, not x4,
+    so the sync-region frequency bump that absorbs it is small.
+
+    Amplitude is the local analytic envelope of the existing signal at either
+    end (which pass 2 put on the BT.470 bell curve), so there is no level
+    step at the splices. Returns uphet modified in place.
+    """
+    FADE_LEN = 8
+    RAMP_LEN = 20
+    MEAS_LEN = 32
+    STEP_PX = (8, 40)
+    BUMP_END_PX = 88
+    BUMP_MAX_HZ = 350e3  # stays inside the 3.900-4.756 MHz legal corridor
+    BUMP_TAPER = 12
+    MAX_DF = 520e3
+
+    f_rest = {True: SECAM_FOR, False: SECAM_FOB}
+    fade = 0.5 - 0.5 * np.cos(np.pi * np.arange(FADE_LEN) / FADE_LEN)
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(RAMP_LEN) / RAMP_LEN)
+    mid_step = 0.5 - 0.5 * np.cos(np.pi * np.arange(32) / 32)
+
+    n_fft = sps_fft.next_fast_len(len(uphet))
+    envelope = np.abs(sps.hilbert(uphet, N=n_fft)[: len(uphet)])
+
+    for linenumber in range(first_line, linesout - 1):
+        line_is_dr = (linenumber % 2 == 0) == dr_on_even
+        f_out_rest = f_rest[line_is_dr]
+        f_in_rest = f_rest[not line_is_dr]
+        start = linenumber * outwidth + blank_start_px
+        end = (linenumber + 1) * outwidth + porch_end_px
+        span = end - start
+        if start - 2 * MEAS_LEN - FADE_LEN < 0 or end + 2 * MEAS_LEN > len(uphet):
+            continue
+        out_meas = _measure_under_carrier(
+            uphet, samp_rate, start - MEAS_LEN, MEAS_LEN, f_out_rest, MAX_DF
+        )
+        in_meas = _measure_under_carrier(
+            uphet, samp_rate, end, MEAS_LEN, f_in_rest, MAX_DF
+        )
+        if out_meas is None or in_meas is None:
+            continue
+        f_out, out_phase_at = out_meas
+        f_in, in_phase_at = in_meas
+        amp_out = np.median(envelope[start - 2 * MEAS_LEN : start - MEAS_LEN])
+        amp_in = np.median(envelope[end + MEAS_LEN : end + 2 * MEAS_LEN])
+        if not (amp_out > 0 and amp_in > 0):
+            continue
+        # Do not let a collapsed or inflated splice neighbourhood set the
+        # level of the whole interval: keep within a factor of the nominal
+        # rest amplitude on the bell curve.
+        nominal_out = rest_amplitude * secam_bell_gain(f_out_rest)
+        nominal_in = rest_amplitude * secam_bell_gain(f_in_rest)
+        amp_out = float(np.clip(amp_out, 0.5 * nominal_out, 1.5 * nominal_out))
+        amp_in = float(np.clip(amp_in, 0.5 * nominal_in, 1.5 * nominal_in))
+
+        next_line_p = span - porch_end_px
+        step0 = min(max(next_line_p + STEP_PX[0], RAMP_LEN), span - RAMP_LEN - 96)
+        step1 = step0 + (STEP_PX[1] - STEP_PX[0])
+        q = FADE_LEN
+        span_ext = span + FADE_LEN
+        f_prof = np.empty(span_ext)
+        f_prof[:q] = f_out
+        f_prof[q : q + RAMP_LEN] = f_out + (f_out_rest - f_out) * ramp
+        f_prof[q + RAMP_LEN : q + step0] = f_out_rest
+        f_prof[q + step0 : q + step1] = (
+            f_out_rest + (f_in_rest - f_out_rest) * mid_step
+        )
+        f_prof[q + step1 :] = f_in_rest
+
+        phase = out_phase_at(start - q) + (
+            2 * np.pi * np.concatenate(([0.0], np.cumsum(f_prof[:-1]))) / samp_rate
+        )
+        phase_at_end = phase[-1] + 2 * np.pi * f_prof[-1] / samp_rate
+        err = np.angle(np.exp(1j * (in_phase_at(end) - phase_at_end)))
+
+        b0 = max(RAMP_LEN + 4, next_line_p - 16)
+        b1 = min(next_line_p + BUMP_END_PX, span - RAMP_LEN - 4)
+        hold_len = (span - RAMP_LEN) - b1
+        if b1 - b0 < 2 * BUMP_TAPER + 8 or hold_len < 24:
+            continue
+        bump_area = b1 - b0 - BUMP_TAPER
+        bump_capacity = 2 * np.pi * BUMP_MAX_HZ * bump_area / samp_rate
+        err_bump = np.clip(err, -bump_capacity, bump_capacity)
+        bump_amp = err_bump * samp_rate / (2 * np.pi * bump_area)
+        bump = np.full(b1 - b0, bump_amp)
+        taper = 0.5 - 0.5 * np.cos(np.pi * np.arange(BUMP_TAPER) / BUMP_TAPER)
+        bump[:BUMP_TAPER] *= taper
+        bump[-BUMP_TAPER:] *= taper[::-1]
+        f_prof[q + b0 : q + b1] += bump
+        f_prof[q + b1 : q + span - RAMP_LEN] += (
+            (err - err_bump) * samp_rate / (2 * np.pi * hold_len)
+        )
+        phase = out_phase_at(start - q) + (
+            2 * np.pi * np.concatenate(([0.0], np.cumsum(f_prof[:-1]))) / samp_rate
+        )
+        synth = np.linspace(amp_out, amp_in, span_ext) * np.cos(phase)
+        blend = np.ones(span_ext)
+        blend[:FADE_LEN] = fade
+        uphet[start - q : end] = uphet[start - q : end] * (1.0 - blend) + synth * blend
+
+    return uphet
+
+
 ntsc_color_framing_phase_shift = 33
 ntsc_color_framing_map = {
     # Color Frame I
@@ -2099,6 +2241,23 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
 
     # Block-anchored final band-pass (same band as ME-SECAM).
     uphet = sosfiltfilt_rust(field.rf.Filters["FChromaFinal"], uphet)
+
+    # Final pass over the blanking in the restored domain: whatever the bell
+    # stages and the band-passes rang back into the porch reference window,
+    # rewrite it with the undeviated rest carrier (see
+    # resynthesize_secam_blanking_output).
+    if dr_on_even is not None and not os.environ.get("CHD_AB_NO_OUTPUT_BLANKING"):
+        uphet = resynthesize_secam_blanking_output(
+            uphet,
+            afc.true_samp_rate,
+            linesout,
+            outwidth,
+            blank_start_px,
+            porch_end_px,
+            first_line,
+            dr_on_even,
+            rest_amplitude,
+        )
 
     # No per-line chroma AGC here: the amplitude envelope was synthesised
     # from the BT.470 bell above, and normalizing every line to its porch

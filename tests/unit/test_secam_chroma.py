@@ -445,6 +445,67 @@ class TestSECAMMethod1Upconversion:
         assert np.max(np.abs(amp_err)) < 0.1
         assert np.median(seam_click) < 30e3
 
+    def test_measured_chroma_shift_roundtrip(self):
+        from vhsdecode.chroma import measure_secam_chroma_shift, shift_secam_chroma
+
+        sys_params, _ = _get_m1_params()
+        outlinelen = sys_params["outlinelen"]
+        rng = np.random.default_rng(7)
+        porch_end = 180
+        blank_start = outlinelen - 15
+        n = LINES * outlinelen
+        # deviation-like reference: band-limited noise + per-line steps
+        ref = np.convolve(rng.normal(0, 30e3, n), np.ones(9) / 9, "same")
+        for line in range(LINES):
+            a = line * outlinelen + 400
+            ref[a : a + 300] += 120e3 * (1 if line % 2 else -1)
+        true_lag = 17.4
+        x = np.interp(np.arange(n) - true_lag, np.arange(n), ref)
+        # blanking made deliberately different (the two passes differ there)
+        for line in range(LINES - 1):
+            a = line * outlinelen + blank_start
+            b = (line + 1) * outlinelen + porch_end
+            x[a:b] = rng.normal(0, 80e3, b - a)
+        meas = measure_secam_chroma_shift(
+            ref, x, LINES, outlinelen, porch_end, blank_start, 16
+        )
+        assert meas is not None
+        lag, corr = meas
+        assert corr > 0.6
+        np.testing.assert_allclose(lag, true_lag, atol=0.3)
+        # applying the shift must re-align it
+        y = shift_secam_chroma(x, lag)
+        meas2 = measure_secam_chroma_shift(
+            ref, y, LINES, outlinelen, porch_end, blank_start, 16
+        )
+        assert meas2 is not None
+        assert abs(meas2[0]) < 0.3
+
+    def test_apply_bells_false_ignores_env_knobs(self, monkeypatch):
+        sys_params, rf_params = _get_m1_params()
+        afc = _make_m1_afc(sys_params, rf_params)
+        outlinelen = sys_params["outlinelen"]
+        true_rate = afc.true_samp_rate
+        sig = _make_m1_under_signal(outlinelen, true_rate, 100e3)
+        base, base_freq = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0,
+        )
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "1.0")
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE_MINPHASE", "1")
+        monkeypatch.setenv("CHD_AB_ANTIBELL_NETWORK", "1")
+        with_bells, _ = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0,
+        )
+        without, without_freq = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0, apply_bells=False,
+        )
+        assert not np.allclose(with_bells, base)
+        np.testing.assert_allclose(without, base)
+        np.testing.assert_allclose(without_freq, base_freq)
+
     def test_alternation_fit_rejects_nonalternating(self):
         from vhsdecode.chroma import (
             fit_secam_line_alternation,

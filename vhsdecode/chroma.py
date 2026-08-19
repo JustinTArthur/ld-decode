@@ -1332,7 +1332,8 @@ def secam_bell_gain(freq_hz):
 
 
 def upconvert_secam_method1(
-    chroma, samp_rate, under_bpf, carrier_mult, rest_amplitude, return_envelope=False
+    chroma, samp_rate, under_bpf, carrier_mult, rest_amplitude,
+    return_envelope=False, apply_bells=True
 ):
     """Restore the studio SECAM chroma block from a method 1 colour-under
     signal (IEC 60774-1 6.4.1: recorded through a divide-by-4 counter) by
@@ -1350,6 +1351,11 @@ def upconvert_secam_method1(
     (the latter is reused for line identification). With return_envelope the
     band-passed under-carrier envelope is returned as a third element (used
     by regenerate_secam_blanking for local amplitude matching).
+
+    apply_bells=False ignores the experimental bell env knobs (under-cloche,
+    anti-bell/bell network phase) and produces the plain quasi-static
+    restoration: used for the identification pass, whose output doubles as
+    the dispersion-free timing reference for the measured advance.
     """
     mask_spec = os.environ.get("CHD_AB_UNDER_MASK")
     if mask_spec:
@@ -1389,7 +1395,27 @@ def upconvert_secam_method1(
     # way a hardware lowband bell block does. CHD_AB_UNDER_CLOCHE is the
     # exponent on the BT.470 inverse-bell magnitude mapped to the counted-down
     # block (1.0 = full receiver depth, 0.5 = ~half depth in dB).
-    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0))
+    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0)) if apply_bells else 0.0
+    # Opt-in splatter-probe gate: chroma never lives at 0.55-0.85 MHz, so
+    # energy there (relative to the colour-under block) is luma-FM sideband
+    # splatter by construction. Below the threshold the tape does not need
+    # the min-phase realization's suppression, so fall back to the
+    # zero-phase cloche (exact timing, no advance needed). Stateless and
+    # thread-safe: decided per call from this block's own signal.
+    use_minphase = bool(os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"))
+    gate = os.environ.get("CHD_AB_SPLATTER_GATE")
+    if cloche_exp > 0 and use_minphase and gate:
+        nyq_g = samp_rate / 2
+        probe_sos_g = sps.butter(3, [550e3 / nyq_g, 850e3 / nyq_g],
+                                 btype="bandpass", output="sos")
+        probe_rms = np.sqrt(np.mean(sps.sosfiltfilt(probe_sos_g, chroma) ** 2))
+        under_rms = np.sqrt(np.mean(filtered ** 2))
+        ratio = probe_rms / max(under_rms, 1e-12)
+        use_minphase = ratio >= float(gate)
+        ldd.logger.debug(
+            "SECAM splatter probe: probe/under RMS %.3f (threshold %s) -> %s cloche"
+            % (ratio, gate, "min-phase" if use_minphase else "zero-phase")
+        )
     if cloche_exp > 0:
         f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
         n_cl = sps_fft.next_fast_len(len(filtered))
@@ -1414,7 +1440,7 @@ def upconvert_secam_method1(
             # shallower floor below centre: saturated reds and yellows park
             # the carrier at the low end of the corridor
             g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
-        if os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"):
+        if use_minphase:
             # Minimum-phase realization of the same magnitude via the
             # cepstral method: phase is the Hilbert transform of ln|g|,
             # so magnitude and phase form the causal pair a real network
@@ -1570,7 +1596,7 @@ def upconvert_secam_method1(
     else:
         limited = np.zeros_like(envelope)
 
-    if os.environ.get("CHD_AB_ANTIBELL_NETWORK"):
+    if apply_bells and os.environ.get("CHD_AB_ANTIBELL_NETWORK"):
         # JVC playback-style anti-bell as a true LTI network (magnitude and
         # phase of the standard rational function) instead of the
         # quasi-static amplitude law.
@@ -1585,7 +1611,7 @@ def upconvert_secam_method1(
         restored = np.fft.irfft(spec_ab * hb_ab, n=n_ab)[: len(restored)]
     else:
         restored = rest_amplitude * gain * limited * np.cos(carrier_mult * phase)
-    if os.environ.get("CHD_AB_BELL_NETWORK_PHASE"):
+    if apply_bells and os.environ.get("CHD_AB_BELL_NETWORK_PHASE"):
         n_ph = sps_fft.next_fast_len(len(restored))
         spec = np.fft.rfft(restored, n=n_ph)
         fax = np.fft.rfftfreq(n_ph, 1.0 / samp_rate)
@@ -2159,6 +2185,68 @@ def _secam_method_diagnostic(field, chroma, linesout, outwidth):
             )
 
 
+def measure_secam_chroma_shift(
+    ref_freq, freq, linesout, outwidth, porch_end_px, blank_start_px,
+    first_line, max_lag=64,
+):
+    """Per-field chroma timing offset of `freq` relative to `ref_freq`
+    (instantaneous-frequency arrays from two restoration passes of the same
+    field), in samples; positive = `freq` is later. Pooled over the active
+    video only (the two passes differ in the blanking on purpose), by
+    normalized FFT cross-correlation with parabolic sub-sample refinement.
+    Stateless: a pure function of one field's data. Returns (lag, peak_corr)
+    or None if there is not enough active-region contrast to measure.
+    """
+    n = min(len(ref_freq), len(freq), linesout * outwidth)
+    mask = np.zeros(n, dtype=bool)
+    for line in range(first_line, linesout - 1):
+        a = line * outwidth + porch_end_px + 8
+        b = line * outwidth + blank_start_px - 8
+        if b > a:
+            mask[a : min(b, n)] = True
+    a_sig = np.where(mask, ref_freq[:n], 0.0)
+    b_sig = np.where(mask, freq[:n], 0.0)
+    m = mask.sum()
+    if m < 1000:
+        return None
+    a_sig[mask] -= a_sig[mask].mean()
+    b_sig[mask] -= b_sig[mask].mean()
+    na = np.sqrt(np.sum(a_sig**2))
+    nb = np.sqrt(np.sum(b_sig**2))
+    # Require real deviation contrast, not just noise (~5 kHz rms on an
+    # undeviated field would make the peak meaningless anyway).
+    if na < 1.0 or nb < 1.0 or np.std(a_sig[mask]) < 3e3:
+        return None
+    nfft = sps_fft.next_fast_len(n + max_lag)
+    xc = np.fft.irfft(
+        np.fft.rfft(b_sig, nfft) * np.conj(np.fft.rfft(a_sig, nfft)), nfft
+    )
+    lags = np.concatenate([np.arange(0, max_lag + 1), np.arange(-max_lag, 0)])
+    vals = np.concatenate([xc[: max_lag + 1], xc[-max_lag:]]) / (na * nb)
+    k = int(np.argmax(vals))
+    peak = vals[k]
+    # parabolic refinement on the circular neighbourhood
+    km = (k - 1) % len(vals)
+    kp = (k + 1) % len(vals)
+    den = vals[km] - 2 * vals[k] + vals[kp]
+    frac = 0.5 * (vals[km] - vals[kp]) / den if den != 0 else 0.0
+    return float(lags[k] + frac), float(peak)
+
+
+def shift_secam_chroma(restored, lag_samples):
+    """Translate the restored chroma signal LEFT by lag_samples (advance a
+    late signal into alignment) with a linear-phase ramp; sub-sample capable.
+    Zero-padded so nothing wraps into the field."""
+    if abs(lag_samples) < 0.02:
+        return restored
+    n = len(restored)
+    nfft = sps_fft.next_fast_len(n + 256)
+    spec = np.fft.rfft(restored, nfft)
+    fax = np.fft.rfftfreq(nfft)
+    out = np.fft.irfft(spec * np.exp(2j * np.pi * fax * lag_samples), nfft)
+    return out[:n]
+
+
 def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     """SECAM method 1 chroma restoration: x4 phase multiplication instead of
     a heterodyne mix, plus BT.470 bell amplitude regeneration."""
@@ -2168,6 +2256,9 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     # Peak amplitude such that the undeviated carrier lands near the same
     # porch RMS level the other formats' chroma AGC normalizes to.
     rest_amplitude = field.rf.SysParams["burst_abs_ref"] * np.sqrt(2.0)
+    # Pass 1 always runs bell-free: it feeds line identification, and its
+    # dispersion-free inst_freq doubles as the timing reference for the
+    # measured advance below.
     restored, inst_freq, envelope = upconvert_secam_method1(
         chroma,
         afc.true_samp_rate,
@@ -2175,6 +2266,13 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
         afc.carrier_mult,
         rest_amplitude,
         return_envelope=True,
+        apply_bells=False,
+    )
+    ref_inst_freq = inst_freq
+    bells_active = (
+        float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0) or 0) > 0
+        or bool(os.environ.get("CHD_AB_ANTIBELL_NETWORK"))
+        or bool(os.environ.get("CHD_AB_BELL_NETWORK_PHASE"))
     )
 
     STARTING_LINE = 16
@@ -2220,6 +2318,19 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
             dr_on_even,
             afc.carrier_mult,
         )
+        ldd.logger.debug(
+            "SECAM blanking reference regenerated (%s, fit confidence %s)"
+            % (parity_source, "%.02f" % fit[1] if fit is not None else "n/a")
+        )
+    else:
+        blank_start_px = None
+        cleaned = chroma
+        ldd.logger.debug(
+            "SECAM blanking left as-is (line ident confidence too low, "
+            "no parity lock)"
+        )
+
+    if dr_on_even is not None or bells_active:
         restored, inst_freq = upconvert_secam_method1(
             cleaned,
             afc.true_samp_rate,
@@ -2227,15 +2338,32 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
             afc.carrier_mult,
             rest_amplitude,
         )
-        ldd.logger.debug(
-            "SECAM blanking reference regenerated (%s, fit confidence %s)"
-            % (parity_source, "%.02f" % fit[1] if fit is not None else "n/a")
+
+    # Measured advance: the bell stages (min-phase cloche + constant
+    # advance, anti-bell network) carry a content-weighted effective group
+    # delay that no analytic constant predicts per tape (measured 0.5-1.0 us
+    # spread across decks). Cross-correlate this field's restored deviation
+    # against the bell-free pass-1 reference and translate the output onto
+    # it. Stateless: measured and applied per field.
+    if bells_active and not os.environ.get("CHD_AB_NO_MEASURED_ADVANCE"):
+        bsp = blank_start_px
+        if bsp is None:
+            bsp = int(field.usectooutpx(field.rf.SysParams["activeVideoUS"][1] - 0.85))
+        meas = measure_secam_chroma_shift(
+            ref_inst_freq, inst_freq, linesout, outwidth,
+            porch_end_px, bsp, first_line,
         )
-    else:
-        ldd.logger.debug(
-            "SECAM blanking left as-is (line ident confidence too low, "
-            "no parity lock)"
-        )
+        if meas is not None and meas[1] > 0.5 and abs(meas[0]) < 60:
+            restored = shift_secam_chroma(restored, meas[0])
+            ldd.logger.debug(
+                "SECAM measured advance: %.02f px (%.03f us), corr %.02f"
+                % (meas[0], meas[0] / afc.true_samp_rate * 1e6, meas[1])
+            )
+        else:
+            ldd.logger.debug(
+                "SECAM measured advance skipped (unmeasurable field: %s)"
+                % (("corr %.02f lag %.01f" % (meas[1], meas[0])) if meas else "no contrast")
+            )
 
     uphet = restored[: linesout * outwidth]
 

@@ -2247,6 +2247,45 @@ def shift_secam_chroma(restored, lag_samples):
     return out[:n]
 
 
+def secam_yc_registration_delay_us(rf):
+    """Y/C registration delay (us) still missing from the colour-under
+    chroma after the demod-block chroma_offset roll: the luma output filter
+    FVideo carries the FM de-emphasis with its causal phase, so luma content
+    is delayed by the filter's low-frequency group delay while the
+    zero-phase chroma path is not ("Move chroma to compensate for Y filter
+    delay ... ideally it should be calculated if possible", 2020). This
+    calculates it: the LF phase slope of the actual FVideo response (the
+    flat-area group delay - colour bodies and the band-limited chroma
+    transitions compare against luma LF content, not luma edges) minus what
+    chroma_offset already compensates. Computed from the filters in use, so
+    it tracks filter changes and sample rates by construction; cached on the
+    rf object.
+    """
+    cached = getattr(rf, "_secam_yc_delay_us", None)
+    if cached is not None:
+        return cached
+    fv = rf.Filters["FVideo"]
+    # LF plateau group delay from the unwrapped phase slope over 1..20 kHz
+    # (the deemph GD falls off above ~50 kHz; colour bodies and the
+    # band-limited colour transitions compare against this plateau).
+    step_hz = rf.freq_hz / rf.blocklen
+    j1 = max(int(round(1e3 / step_hz)), 1)
+    j2 = max(int(round(20e3 / step_hz)), j1 + 4)
+    fax = np.arange(j1, j2 + 1) * step_hz
+    ph = np.unwrap(np.angle(fv[j1 : j2 + 1]))
+    tau_s = -np.polyfit(2 * np.pi * fax, ph, 1)[0]
+    existing_s = getattr(rf.options, "chroma_offset", 0) / rf.freq_hz
+    val = (tau_s - existing_s) * 1e6
+    rf._secam_yc_delay_us = val
+    if ldd.logger is not None:
+        ldd.logger.debug(
+            "SECAM Y/C registration delay: FVideo LF group delay %.03f us"
+            " - chroma_offset %.03f us -> delaying chroma %.03f us"
+            % (tau_s * 1e6, existing_s * 1e6, val)
+        )
+    return val
+
+
 def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     """SECAM method 1 chroma restoration: x4 phase multiplication instead of
     a heterodyne mix, plus BT.470 bell amplitude regeneration."""
@@ -2256,6 +2295,26 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     # Peak amplitude such that the undeviated carrier lands near the same
     # porch RMS level the other formats' chroma AGC normalizes to.
     rest_amplitude = field.rf.SysParams["burst_abs_ref"] * np.sqrt(2.0)
+
+    # Y/C registration delay (us, positive = delay chroma): calculated per
+    # decode from the luma filter chain (see secam_yc_registration_delay_us;
+    # ~0.9 us for VHS SECAM at the current filter defaults, empirically
+    # confirmed against the eye on two decks). Applied in the under domain
+    # BEFORE the two-pass restore, so the content's own blanking edges land
+    # where the line-anchored blanking regeneration and porch windows expect
+    # them; applying it after the blanking passes shifted the synthesized
+    # rest hold into active video instead. CHD_AB_CHROMA_DELAY_US overrides
+    # (0 disables).
+    yc_env = os.environ.get("CHD_AB_CHROMA_DELAY_US")
+    if yc_env not in (None, ""):
+        yc_delay_us = float(yc_env)
+    else:
+        yc_delay_us = secam_yc_registration_delay_us(field.rf)
+    if yc_delay_us != 0.0:
+        chroma = shift_secam_chroma(
+            np.asarray(chroma, dtype=np.float64),
+            -yc_delay_us * 1e-6 * afc.true_samp_rate,
+        )
     # Pass 1 always runs bell-free: it feeds line identification, and its
     # dispersion-free inst_freq doubles as the timing reference for the
     # measured advance below.

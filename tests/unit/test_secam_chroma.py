@@ -506,6 +506,33 @@ class TestSECAMMethod1Upconversion:
         np.testing.assert_allclose(without, base)
         np.testing.assert_allclose(without_freq, base_freq)
 
+    def test_yc_registration_delay_derivation(self):
+        from vhsdecode.chroma import secam_yc_registration_delay_us
+
+        class FakeOpts:
+            chroma_offset = 5
+
+        class FakeRF:
+            freq_hz = 40e6
+            blocklen = 32768
+            options = FakeOpts()
+            Filters = {}
+
+        rf = FakeRF()
+        # Synthetic FVideo: flat magnitude with a pure 1.0 us delay -> the
+        # derivation must report 1.0 us minus the chroma_offset compensation
+        # (5 samples at 40 MHz = 0.125 us).
+        fax = np.fft.rfftfreq(rf.blocklen, 1 / rf.freq_hz)
+        rf.Filters["FVideo"] = np.exp(-2j * np.pi * fax * 1.0e-6)
+        np.testing.assert_allclose(
+            secam_yc_registration_delay_us(rf), 1.0 - 0.125, atol=1e-3
+        )
+        # cached
+        rf.Filters["FVideo"] = None
+        np.testing.assert_allclose(
+            secam_yc_registration_delay_us(rf), 1.0 - 0.125, atol=1e-3
+        )
+
     def test_alternation_fit_rejects_nonalternating(self):
         from vhsdecode.chroma import (
             fit_secam_line_alternation,

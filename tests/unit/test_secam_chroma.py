@@ -506,32 +506,100 @@ class TestSECAMMethod1Upconversion:
         np.testing.assert_allclose(without, base)
         np.testing.assert_allclose(without_freq, base_freq)
 
-    def test_yc_registration_delay_derivation(self):
+    def test_yc_registration_delay_derivation(self, monkeypatch):
         from vhsdecode.chroma import secam_yc_registration_delay_us
 
-        class FakeOpts:
-            chroma_offset = 5
+        sys_params, rf_params = _get_m1_params()
+        afc = _make_m1_afc(sys_params, rf_params)
 
         class FakeRF:
-            freq_hz = 40e6
-            blocklen = 32768
-            options = FakeOpts()
-            Filters = {}
+            chroma_afc = afc
 
+        for var in ("CHD_AB_UNDER_CLOCHE", "CHD_AB_UNDER_CLOCHE_MINPHASE"):
+            monkeypatch.delenv(var, raising=False)
+
+        def val():
+            rf = FakeRF()
+            return secam_yc_registration_delay_us(rf)
+
+        # no cloche / zero-phase cloche: no dispersion, no delay
+        assert val() == 0.0
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "1.0")
+        assert val() == 0.0
+        # nominal min-phase: the visually validated ~0.9 us
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE_MINPHASE", "1")
+        nominal = val()
+        assert 0.7 < nominal < 1.1
+        # shallower cloche has less dispersion -> smaller delay
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "0.5")
+        assert 0.0 < val() < nominal
+        # cached per rf object
         rf = FakeRF()
-        # Synthetic FVideo: flat magnitude with a pure 1.0 us delay -> the
-        # derivation must report 1.0 us minus the chroma_offset compensation
-        # (5 samples at 40 MHz = 0.125 us).
-        fax = np.fft.rfftfreq(rf.blocklen, 1 / rf.freq_hz)
-        rf.Filters["FVideo"] = np.exp(-2j * np.pi * fax * 1.0e-6)
-        np.testing.assert_allclose(
-            secam_yc_registration_delay_us(rf), 1.0 - 0.125, atol=1e-3
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "1.0")
+        a = secam_yc_registration_delay_us(rf)
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "0.5")
+        assert secam_yc_registration_delay_us(rf) == a
+
+    def test_measured_chroma_shift_roundtrip(self):
+        from vhsdecode.chroma import measure_secam_chroma_shift, shift_secam_chroma
+
+        sys_params, _ = _get_m1_params()
+        outlinelen = sys_params["outlinelen"]
+        rng = np.random.default_rng(7)
+        porch_end = 180
+        blank_start = outlinelen - 15
+        n = LINES * outlinelen
+        # deviation-like reference: band-limited noise + per-line steps
+        ref = np.convolve(rng.normal(0, 30e3, n), np.ones(9) / 9, "same")
+        for line in range(LINES):
+            a = line * outlinelen + 400
+            ref[a : a + 300] += 120e3 * (1 if line % 2 else -1)
+        true_lag = 17.4
+        x = np.interp(np.arange(n) - true_lag, np.arange(n), ref)
+        # blanking made deliberately different (the two passes differ there)
+        for line in range(LINES - 1):
+            a = line * outlinelen + blank_start
+            b = (line + 1) * outlinelen + porch_end
+            x[a:b] = rng.normal(0, 80e3, b - a)
+        meas = measure_secam_chroma_shift(
+            ref, x, LINES, outlinelen, porch_end, blank_start, 16
         )
-        # cached
-        rf.Filters["FVideo"] = None
-        np.testing.assert_allclose(
-            secam_yc_registration_delay_us(rf), 1.0 - 0.125, atol=1e-3
+        assert meas is not None
+        lag, corr = meas
+        assert corr > 0.6
+        np.testing.assert_allclose(lag, true_lag, atol=0.3)
+        # applying the shift must re-align it
+        y = shift_secam_chroma(x, lag)
+        meas2 = measure_secam_chroma_shift(
+            ref, y, LINES, outlinelen, porch_end, blank_start, 16
         )
+        assert meas2 is not None
+        assert abs(meas2[0]) < 0.3
+
+    def test_apply_bells_false_ignores_env_knobs(self, monkeypatch):
+        sys_params, rf_params = _get_m1_params()
+        afc = _make_m1_afc(sys_params, rf_params)
+        outlinelen = sys_params["outlinelen"]
+        true_rate = afc.true_samp_rate
+        sig = _make_m1_under_signal(outlinelen, true_rate, 100e3)
+        base, base_freq = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0,
+        )
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE", "1.0")
+        monkeypatch.setenv("CHD_AB_UNDER_CLOCHE_MINPHASE", "1")
+        monkeypatch.setenv("CHD_AB_ANTIBELL_NETWORK", "1")
+        with_bells, _ = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0,
+        )
+        without, without_freq = upconvert_secam_method1(
+            sig, true_rate, afc.get_secam_under_bandpass(),
+            afc.carrier_mult, 5000.0, apply_bells=False,
+        )
+        assert not np.allclose(with_bells, base)
+        np.testing.assert_allclose(without, base)
+        np.testing.assert_allclose(without_freq, base_freq)
 
     def test_alternation_fit_rejects_nonalternating(self):
         from vhsdecode.chroma import (

@@ -2248,40 +2248,80 @@ def shift_secam_chroma(restored, lag_samples):
 
 
 def secam_yc_registration_delay_us(rf):
-    """Y/C registration delay (us) still missing from the colour-under
-    chroma after the demod-block chroma_offset roll: the luma output filter
-    FVideo carries the FM de-emphasis with its causal phase, so luma content
-    is delayed by the filter's low-frequency group delay while the
-    zero-phase chroma path is not ("Move chroma to compensate for Y filter
-    delay ... ideally it should be calculated if possible", 2020). This
-    calculates it: the LF phase slope of the actual FVideo response (the
-    flat-area group delay - colour bodies and the band-limited chroma
-    transitions compare against luma LF content, not luma edges) minus what
-    chroma_offset already compensates. Computed from the filters in use, so
-    it tracks filter changes and sample rates by construction; cached on the
-    rf object.
+    """Y/C registration delay (us) that re-seats colour transitions after the
+    min-phase lowband cloche: the measured advance nulls the power-weighted
+    MEAN group delay of the field (dominated by slow, near-carrier body
+    modulation, GD up to ~4.4 us), but colour transitions ride the sidebands
+    at ~50-120 kHz from the cloche centre where the GD is far smaller - so
+    after the advance they land early by the difference. This computes that
+    difference from the same cloche construction the restoration uses
+    (magnitude knobs included): corridor-mean GD minus mean sideband GD.
+    Zero when the cloche is zero-phase or absent - those configurations have
+    no dispersion to re-seat (verified on the ME-SECAM bars fixture, whose
+    cloche-free path needs no delay).
+
+    Empirical anchor: ~0.9 us at the nominal knobs (exp 1.0, min-phase, no
+    floors), the winner of a d0.5/d0.9/d1.3 visual triple on two decks. The
+    sideband band choice (50..120 kHz) sets the exact figure within
+    +-0.2 us; the mechanism sets the scale.
+
+    Caveat: with the experimental CHD_AB_SPLATTER_GATE, fields that fall
+    back to the zero-phase cloche need no delay but still get this one.
+    Cached on the rf object (env knobs are static per process).
     """
     cached = getattr(rf, "_secam_yc_delay_us", None)
     if cached is not None:
         return cached
-    fv = rf.Filters["FVideo"]
-    # LF plateau group delay from the unwrapped phase slope over 1..20 kHz
-    # (the deemph GD falls off above ~50 kHz; colour bodies and the
-    # band-limited colour transitions compare against this plateau).
-    step_hz = rf.freq_hz / rf.blocklen
-    j1 = max(int(round(1e3 / step_hz)), 1)
-    j2 = max(int(round(20e3 / step_hz)), j1 + 4)
-    fax = np.arange(j1, j2 + 1) * step_hz
-    ph = np.unwrap(np.angle(fv[j1 : j2 + 1]))
-    tau_s = -np.polyfit(2 * np.pi * fax, ph, 1)[0]
-    existing_s = getattr(rf.options, "chroma_offset", 0) / rf.freq_hz
-    val = (tau_s - existing_s) * 1e6
+    val = 0.0
+    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0) or 0)
+    if cloche_exp > 0 and os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"):
+        samp_rate = rf.chroma_afc.true_samp_rate
+        f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
+        n_cl = 65536
+        fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)
+        dz = float(os.environ.get("CHD_AB_UNDER_CLOCHE_DEADZONE_KHZ", 0)) * 1e3
+        if dz > 0:
+            eff = np.maximum(np.abs(fax - f0u) - dz, 0.0)
+            Fu = 2.0 * eff / f0u
+        else:
+            Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
+        g = np.abs((1 + 1.26j * Fu) / (1 + 16j * Fu)) ** cloche_exp
+        floor_db = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_DB", 0))
+        if floor_db > 0:
+            g = np.maximum(g, 10.0 ** (-floor_db / 20.0))
+        floor_lo = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_LO_DB", 0))
+        if floor_lo > 0:
+            g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
+        # same cepstral min-phase construction as the restoration pass
+        lnmag = np.concatenate([np.log(np.maximum(g, 1e-6)),
+                                np.log(np.maximum(g, 1e-6))[-2:0:-1]])
+        nfull = len(lnmag)
+        cep = np.fft.ifft(lnmag).real
+        lift = np.zeros(nfull)
+        lift[0] = 1.0
+        lift[1:nfull // 2] = 2.0
+        lift[nfull // 2] = 1.0
+        hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+        ph = np.unwrap(np.angle(hmp))
+        dfreq = fax[1] - fax[0]
+        tau = -np.gradient(ph) / (2.0 * np.pi * dfreq)
+        # effective advance = what the measured advance converges on
+        # (content power-weighted mean GD); the corridor mean is its proxy,
+        # and the numeric ADVANCE_US override replaces it only when the
+        # measured advance is disabled.
+        sel = (fax >= 975e3) & (fax <= 1189.0625e3)
+        adv_s = float(np.mean(tau[sel]))
+        adv_env = os.environ.get("CHD_AB_UNDER_CLOCHE_ADVANCE_US", "auto")
+        if os.environ.get("CHD_AB_NO_MEASURED_ADVANCE") and adv_env != "auto":
+            adv_s = float(adv_env) * 1e-6
+        side = ((np.abs(fax - f0u) >= 40e3) & (np.abs(fax - f0u) <= 100e3)
+                & (fax > 0))
+        val = (adv_s - float(np.mean(tau[side]))) * 1e6
     rf._secam_yc_delay_us = val
     if ldd.logger is not None:
         ldd.logger.debug(
-            "SECAM Y/C registration delay: FVideo LF group delay %.03f us"
-            " - chroma_offset %.03f us -> delaying chroma %.03f us"
-            % (tau_s * 1e6, existing_s * 1e6, val)
+            "SECAM Y/C registration delay (cloche dispersion residual): "
+            "delaying chroma %.03f us" % val
         )
     return val
 
@@ -2296,10 +2336,11 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     # porch RMS level the other formats' chroma AGC normalizes to.
     rest_amplitude = field.rf.SysParams["burst_abs_ref"] * np.sqrt(2.0)
 
-    # Y/C registration delay (us, positive = delay chroma): calculated per
-    # decode from the luma filter chain (see secam_yc_registration_delay_us;
-    # ~0.9 us for VHS SECAM at the current filter defaults, empirically
-    # confirmed against the eye on two decks). Applied in the under domain
+    # Y/C registration delay (us, positive = delay chroma): calculated from
+    # the min-phase cloche's own dispersion (see
+    # secam_yc_registration_delay_us; ~0.9 us at the nominal bell knobs,
+    # winner of a d0.5/d0.9/d1.3 visual triple on two decks; exactly 0 when
+    # the cloche is zero-phase or absent). Applied in the under domain
     # BEFORE the two-pass restore, so the content's own blanking edges land
     # where the line-anchored blanking regeneration and porch windows expect
     # them; applying it after the blanking passes shifted the synthesized

@@ -1331,6 +1331,33 @@ def secam_bell_gain(freq_hz):
     return np.sqrt((1.0 + (16.0 * bell_f) ** 2) / (1.0 + (1.26 * bell_f) ** 2))
 
 
+def _cloche_gd_equalize(hmp, fax, f0u, samp_rate):
+    """Corridor group-delay equaliser for the min-phase cloche: an all-pass
+    that flattens the filter's GD to its transition-sideband value across the
+    deviation corridor (full correction within +-CHD_AB_UNDER_CLOCHE_GDEQ_W1
+    of the centre, cosine-tapered to no correction by +-_W2), leaving the
+    skirts' dispersion - where the ghost suppression lives - untouched.
+    Magnitude is unchanged. With this, bodies and transitions co-time, so no
+    Y/C re-seat delay is needed (the derivation returns ~0 automatically).
+    The broadcast-era analogue is the studio group-delay corrector; consumer
+    decks never had one."""
+    w1 = float(os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ_W1", 120e3))
+    w2 = float(os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ_W2", 170e3))
+    ph = np.unwrap(np.angle(hmp))
+    dfreq = fax[1] - fax[0]
+    tau = -np.gradient(ph) / (2.0 * np.pi * dfreq)
+    off = np.abs(fax - f0u)
+    ring = (off >= 100e3) & (off <= 140e3)
+    tau_target = float(np.mean(tau[ring]))
+    w = np.zeros_like(fax)
+    w[off <= w1] = 1.0
+    t = (off > w1) & (off < w2)
+    w[t] = 0.5 + 0.5 * np.cos(np.pi * (off[t] - w1) / (w2 - w1))
+    excess = w * (tau - tau_target)
+    phi = 2.0 * np.pi * np.cumsum(excess) * dfreq
+    return hmp * np.exp(1j * phi)
+
+
 def upconvert_secam_method1(
     chroma, samp_rate, under_bpf, carrier_mult, rest_amplitude,
     return_envelope=False, apply_bells=True
@@ -1455,6 +1482,8 @@ def upconvert_secam_method1(
             lift[1:nfull // 2] = 2.0
             lift[nfull // 2] = 1.0
             hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+            if os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ"):
+                hmp = _cloche_gd_equalize(hmp, fax, f0u, samp_rate)
             adv_env = os.environ.get("CHD_AB_UNDER_CLOCHE_ADVANCE_US", "auto")
             if adv_env == "auto":
                 # cancel the bulk group delay: mean GD of the constructed
@@ -2302,6 +2331,8 @@ def secam_yc_registration_delay_us(rf):
         lift[1:nfull // 2] = 2.0
         lift[nfull // 2] = 1.0
         hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+        if os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ"):
+            hmp = _cloche_gd_equalize(hmp, fax, f0u, samp_rate)
         ph = np.unwrap(np.angle(hmp))
         dfreq = fax[1] - fax[0]
         tau = -np.gradient(ph) / (2.0 * np.pi * dfreq)

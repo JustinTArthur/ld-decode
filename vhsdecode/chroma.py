@@ -1331,6 +1331,34 @@ def secam_bell_gain(freq_hz):
     return np.sqrt((1.0 + (16.0 * bell_f) ** 2) / (1.0 + (1.26 * bell_f) ** 2))
 
 
+def _env_flag(name, default):
+    """Boolean env knob: unset -> default; '', '0', 'false', 'no', 'off'
+    (any case) -> False; anything else -> True."""
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def secam_cloche_knobs(apply_bells=True):
+    """(exponent, min_phase) of the lowband cloche applied to the SECAM
+    method 1 under band before the phase measurement.
+
+    Defaults ON: exponent 1.0 (full receiver depth) realised as a min-phase
+    network - together with the default-on anti-bell network
+    (CHD_AB_ANTIBELL_NETWORK), the measured per-field advance and the
+    cloche-derived Y/C delay, the configuration that won the bell study.
+    CHD_AB_UNDER_CLOCHE=0 disables the cloche altogether (and with it the
+    advance and the Y/C delay); CHD_AB_UNDER_CLOCHE_MINPHASE=0 falls back to
+    the zero-phase realisation. apply_bells=False reports the cloche as off
+    (the identification pass runs bell-free).
+    """
+    if not apply_bells:
+        return 0.0, False
+    exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 1.0) or 0)
+    return exp, _env_flag("CHD_AB_UNDER_CLOCHE_MINPHASE", True)
+
+
 def _cloche_gd_equalize(hmp, fax, f0u, samp_rate):
     """Corridor group-delay equaliser for the min-phase cloche: an all-pass
     that flattens the filter's GD to its transition-sideband value across the
@@ -1379,10 +1407,11 @@ def upconvert_secam_method1(
     band-passed under-carrier envelope is returned as a third element (used
     by regenerate_secam_blanking for local amplitude matching).
 
-    apply_bells=False ignores the experimental bell env knobs (under-cloche,
-    anti-bell/bell network phase) and produces the plain quasi-static
-    restoration: used for the identification pass, whose output doubles as
-    the dispersion-free timing reference for the measured advance.
+    apply_bells=False ignores the bell stages (the default-on under-cloche
+    and the experimental anti-bell/bell network phase knobs) and produces
+    the plain quasi-static restoration: used for the identification pass,
+    whose output doubles as the dispersion-free timing reference for the
+    measured advance.
     """
     mask_spec = os.environ.get("CHD_AB_UNDER_MASK")
     if mask_spec:
@@ -1417,19 +1446,19 @@ def upconvert_secam_method1(
     else:
         filtered = sosfiltfilt_rust(under_bpf, chroma)
 
-    # Optional receiver-style cloche weighting on the under band before the
-    # phase extraction: attenuates off-carrier energy (luma-FM splatter) the
-    # way a hardware lowband bell block does. CHD_AB_UNDER_CLOCHE is the
-    # exponent on the BT.470 inverse-bell magnitude mapped to the counted-down
-    # block (1.0 = full receiver depth, 0.5 = ~half depth in dB).
-    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0)) if apply_bells else 0.0
+    # Receiver-style cloche weighting on the under band before the phase
+    # extraction: attenuates off-carrier energy (luma-FM splatter) the way a
+    # hardware lowband bell block does. CHD_AB_UNDER_CLOCHE is the exponent
+    # on the BT.470 inverse-bell magnitude mapped to the counted-down block
+    # (1.0 = full receiver depth, the default; 0.5 = ~half depth in dB; 0 =
+    # off). Realised min-phase by default (see secam_cloche_knobs).
+    cloche_exp, use_minphase = secam_cloche_knobs(apply_bells)
     # Opt-in splatter-probe gate: chroma never lives at 0.55-0.85 MHz, so
     # energy there (relative to the colour-under block) is luma-FM sideband
     # splatter by construction. Below the threshold the tape does not need
     # the min-phase realization's suppression, so fall back to the
     # zero-phase cloche (exact timing, no advance needed). Stateless and
     # thread-safe: decided per call from this block's own signal.
-    use_minphase = bool(os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"))
     gate = os.environ.get("CHD_AB_SPLATTER_GATE")
     if cloche_exp > 0 and use_minphase and gate:
         nyq_g = samp_rate / 2
@@ -1443,6 +1472,7 @@ def upconvert_secam_method1(
             "SECAM splatter probe: probe/under RMS %.3f (threshold %s) -> %s cloche"
             % (ratio, gate, "min-phase" if use_minphase else "zero-phase")
         )
+    cloche_mag = None
     if cloche_exp > 0:
         f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
         n_cl = sps_fft.next_fast_len(len(filtered))
@@ -1467,6 +1497,7 @@ def upconvert_secam_method1(
             # shallower floor below centre: saturated reds and yellows park
             # the carrier at the low end of the corridor
             g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
+        cloche_mag = (fax, g)
         if use_minphase:
             # Minimum-phase realization of the same magnitude via the
             # cepstral method: phase is the Hilbert transform of ln|g|,
@@ -1618,17 +1649,34 @@ def upconvert_secam_method1(
     # constant-amplitude divider chain of a real deck - and it doubles as
     # the squelch that keeps carrier-free noise from becoming full-scale
     # splatter.
-    env_med = np.median(envelope)
+    env_amp = envelope
+    if cloche_mag is not None and _env_flag("CHD_AB_UNDER_CLOCHE_ENVCOMP", False):
+        # Divide the lowband cloche's (quasi-static) attenuation back out of
+        # the envelope before it becomes the amplitude term, so the emitted
+        # amplitude law is the anti-bell alone - as in a deck, where a
+        # limiter sits between the PB bell and the PB A-bell (LA70100M PB
+        # chain: 1.1 MHz BELL -> x2 -> x2 -> LIM -> 4.3 MHz A-BELL). Without
+        # this the passthrough carries the cloche's inverse-bell weighting
+        # into the output and the regenerated bell is cancelled (flat
+        # envelope at exponent 1). Genuine dips (dropouts, clicks) are
+        # preserved either way. Honours the sculpting knobs through the
+        # actual constructed magnitude.
+        fax_c, g_c = cloche_mag
+        g_at = np.interp(inst_freq / carrier_mult, fax_c, g_c)
+        env_amp = envelope / np.maximum(g_at, 1e-3)
+    env_med = np.median(env_amp)
     if env_med > 0:
-        limited = np.minimum(envelope / env_med,
+        limited = np.minimum(env_amp / env_med,
                              float(os.environ.get("CHD_AB_ENV_CAP", 1.25)))
     else:
-        limited = np.zeros_like(envelope)
+        limited = np.zeros_like(env_amp)
 
-    if apply_bells and os.environ.get("CHD_AB_ANTIBELL_NETWORK"):
+    if apply_bells and _env_flag("CHD_AB_ANTIBELL_NETWORK", True):
         # JVC playback-style anti-bell as a true LTI network (magnitude and
         # phase of the standard rational function) instead of the
-        # quasi-static amplitude law.
+        # quasi-static amplitude law. Default on (the Bells Study
+        # configuration); CHD_AB_ANTIBELL_NETWORK=0 restores the
+        # quasi-static gain.
         restored = rest_amplitude * limited * np.cos(carrier_mult * phase)
         n_ab = sps_fft.next_fast_len(len(restored))
         spec_ab = np.fft.rfft(restored, n=n_ab)
@@ -2289,7 +2337,7 @@ def secam_yc_registration_delay_us(rf):
     no dispersion to re-seat (verified on the ME-SECAM bars fixture, whose
     cloche-free path needs no delay).
 
-    Empirical anchor: ~0.9 us at the nominal knobs (exp 1.0, min-phase, no
+    Empirical anchor: ~0.9 us at the default knobs (exp 1.0, min-phase, no
     floors), the winner of a d0.5/d0.9/d1.3 visual triple on two decks. The
     sideband band choice (50..120 kHz) sets the exact figure within
     +-0.2 us; the mechanism sets the scale.
@@ -2302,8 +2350,8 @@ def secam_yc_registration_delay_us(rf):
     if cached is not None:
         return cached
     val = 0.0
-    cloche_exp = float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0) or 0)
-    if cloche_exp > 0 and os.environ.get("CHD_AB_UNDER_CLOCHE_MINPHASE"):
+    cloche_exp, use_minphase = secam_cloche_knobs()
+    if cloche_exp > 0 and use_minphase:
         samp_rate = rf.chroma_afc.true_samp_rate
         f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
         n_cl = 65536
@@ -2369,7 +2417,7 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
 
     # Y/C registration delay (us, positive = delay chroma): calculated from
     # the min-phase cloche's own dispersion (see
-    # secam_yc_registration_delay_us; ~0.9 us at the nominal bell knobs,
+    # secam_yc_registration_delay_us; ~0.9 us at the default bell knobs,
     # winner of a d0.5/d0.9/d1.3 visual triple on two decks; exactly 0 when
     # the cloche is zero-phase or absent). Applied in the under domain
     # BEFORE the two-pass restore, so the content's own blanking edges land
@@ -2401,8 +2449,8 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     )
     ref_inst_freq = inst_freq
     bells_active = (
-        float(os.environ.get("CHD_AB_UNDER_CLOCHE", 0) or 0) > 0
-        or bool(os.environ.get("CHD_AB_ANTIBELL_NETWORK"))
+        secam_cloche_knobs()[0] > 0
+        or _env_flag("CHD_AB_ANTIBELL_NETWORK", True)
         or bool(os.environ.get("CHD_AB_BELL_NETWORK_PHASE"))
     )
 

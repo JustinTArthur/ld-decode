@@ -2668,9 +2668,10 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     # No per-line chroma AGC here: the amplitude envelope was synthesised
     # from the BT.470 bell above, and normalizing every line to its porch
     # level would flatten the intended foR/foB rest amplitude difference.
-    # Just blank the vertical interval / colour-killed lines and log the
-    # porch level like acc() does for the other formats.
-    uphet[: first_line * outwidth] = 0
+    # Blank only colour-killed lines, like chroma_automatic_gain does for
+    # the other formats; the vertical interval ships restored so the field
+    # identification signals (rows 7-14) reach downstream decoders.
+    uphet[: max(field.burst_detected_line, 0) * outwidth] = 0
 
     porch_rms_total = 0.0
     for linenumber in range(STARTING_LINE, linesout):

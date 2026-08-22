@@ -1740,6 +1740,66 @@ def fit_secam_line_alternation(inst_freq, linesout, outwidth, first_line, porch_
     return (even_is_dr >= (n_lines - even_is_dr)), confidence
 
 
+# Field identification signals ("bottles", BT.470-6 option B): on lines 7-15
+# of the first field and 320-328 of the second the studio signal carries
+# trapezoid identification signals that deviate D'R lines up to 4.756 MHz and
+# D'B lines down to 3.900 MHz - beyond any picture deviation, at full
+# amplitude, for most of the line. Field-relative that is rows 7-14 of every
+# TBC field on the tapes that carry them; the rows either side are searched
+# too and fall out through the deviation gate.
+SECAM_BOTTLE_ROWS = (5, 16)  # half-open field-relative row range searched
+SECAM_BOTTLE_MIN_DEVIATION = 250e3  # Hz from the block centre, per row
+SECAM_BOTTLE_MIN_ENVELOPE = 0.5  # x the active-picture envelope median
+SECAM_BOTTLE_MIN_ROWS = 4
+SECAM_BOTTLE_MIN_CONFIDENCE = 0.75
+
+
+def fit_secam_field_ident(
+    inst_freq, envelope, linesout, outwidth, first_line, porch_end_px
+):
+    """Fit the field's D'R/D'B parity from the vertical-interval field
+    identification signals, if the tape carries them.
+
+    Unlike fit_secam_line_alternation this does not depend on the picture:
+    a row counts only if it carries a full-amplitude carrier deviated past
+    SECAM_BOTTLE_MIN_DEVIATION from the block centre (D'R above, D'B below),
+    and at least SECAM_BOTTLE_MIN_ROWS such rows must be present. Carrier-free
+    vertical-interval rows (the usual case on tapes without bottles) never
+    qualify, so a tape without them just gets None.
+
+    Returns (dr_on_even, confidence) like the line fit, or None.
+    """
+    first_row, end_row = SECAM_BOTTLE_ROWS
+    if linesout < end_row or first_line >= linesout:
+        return None
+    n = linesout * outwidth
+    if len(inst_freq) < n or len(envelope) < n:
+        return None
+    active_start = porch_end_px + 30
+    active_end = outwidth - 40
+    freq_rows = inst_freq[:n].reshape(linesout, outwidth)[:, active_start:active_end]
+    env_rows = envelope[:n].reshape(linesout, outwidth)[:, active_start:active_end]
+    env_ref = np.median(env_rows[first_line:])
+    if not env_ref > 0:
+        return None
+
+    rows = np.arange(first_row, end_row)
+    row_freq = np.median(freq_rows[rows], axis=1)
+    row_env = np.median(env_rows[rows], axis=1)
+    centre = (SECAM_FOR + SECAM_FOB) / 2
+    usable = (row_env >= SECAM_BOTTLE_MIN_ENVELOPE * env_ref) & (
+        np.abs(row_freq - centre) >= SECAM_BOTTLE_MIN_DEVIATION
+    )
+    n_rows = int(np.count_nonzero(usable))
+    if n_rows < SECAM_BOTTLE_MIN_ROWS:
+        return None
+    rows = rows[usable]
+    is_dr = row_freq[usable] > centre
+    even_is_dr = np.count_nonzero(is_dr == (rows % 2 == 0))
+    confidence = max(even_is_dr, n_rows - even_is_dr) / n_rows
+    return (even_is_dr >= (n_rows - even_is_dr)), confidence
+
+
 class SecamParityFlywheel:
     """Carry the fitted D'R/D'B alternation across fields.
 
@@ -1750,8 +1810,11 @@ class SecamParityFlywheel:
 
     (verified on all method 1 fixture tapes: TFFT/FTTF sequences). A single
     bit therefore locks the parity of every field in the recording. Fields
-    whose own alternation fit is confident teach `base`; fields whose content
-    can't be fitted (near-neutral pictures, noisy tape) inherit the predicted
+    with a confident parity of their own teach `base` - from the
+    vertical-interval field identification signals where the tape carries
+    them (fit_secam_field_ident), else from the picture's line alternation
+    (fit_secam_line_alternation); fields with neither (near-neutral or
+    single-colour pictures without bottles, noisy tape) inherit the predicted
     parity instead of losing their blanking regeneration.
 
     The lock requires MIN_LOCK agreeing confident fields, expires after
@@ -1774,12 +1837,27 @@ class SecamParityFlywheel:
     def _flip(index):
         return ((index + 1) >> 1) & 1
 
-    def resolve(self, readloc, fit):
+    def _learn(self, n, dr_on_even):
+        base = bool(dr_on_even) ^ bool(self._flip(n))
+        if base == self._base:
+            self._agree += 1
+        else:
+            self._base = base
+            self._agree = 1
+        self._last_confirm = n
+
+    def resolve(self, readloc, fit, field_ident=None):
         """Advance to the field identified by readloc and resolve its parity.
 
-        fit is (dr_on_even, confidence) or None. Returns (dr_on_even, source)
-        with source "measured" or "flywheel", or (None, "unlocked") when
-        neither the fit nor the lock can identify the field.
+        fit is the line-alternation fit (dr_on_even, confidence) or None;
+        field_ident is the field identification (bottle) fit in the same form
+        or None. A confident field ident decides outright - it is the
+        standard's own absolute reference and does not depend on picture
+        content - then a confident line fit; both teach the cycle.
+
+        Returns (dr_on_even, source) with source "bottles", "measured" or
+        "flywheel", or (None, "unlocked") when neither a fit nor the lock can
+        identify the field.
         """
         if readloc != self._last_readloc:
             self._last_readloc = readloc
@@ -1787,14 +1865,12 @@ class SecamParityFlywheel:
         n = self._index
         flip = self._flip(n)
 
+        if field_ident is not None and field_ident[1] >= SECAM_BOTTLE_MIN_CONFIDENCE:
+            self._learn(n, field_ident[0])
+            return bool(field_ident[0]), "bottles"
+
         if fit is not None and fit[1] >= SECAM_IDENT_MIN_CONFIDENCE:
-            base = bool(fit[0]) ^ bool(flip)
-            if base == self._base:
-                self._agree += 1
-            else:
-                self._base = base
-                self._agree = 1
-            self._last_confirm = n
+            self._learn(n, fit[0])
             return bool(fit[0]), "measured"
 
         if (
@@ -2471,11 +2547,29 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
     fit = fit_secam_line_alternation(
         inst_freq, linesout, outwidth, first_line, porch_end_px
     )
+    # Field identification signals in the vertical interval, where the tape
+    # has them: an absolute parity reference that survives the pictures the
+    # line fit can't resolve (near-neutral or dominated by one colour).
+    field_ident = fit_secam_field_ident(
+        inst_freq, envelope, linesout, outwidth, first_line, porch_end_px
+    )
     flywheel = getattr(field.rf, "secam_parity_flywheel", None)
     if flywheel is None:
         flywheel = SecamParityFlywheel()
         field.rf.secam_parity_flywheel = flywheel
-    dr_on_even, parity_source = flywheel.resolve(field.readloc, fit)
+    dr_on_even, parity_source = flywheel.resolve(field.readloc, fit, field_ident)
+    if (
+        field_ident is not None
+        and fit is not None
+        and field_ident[1] >= SECAM_BOTTLE_MIN_CONFIDENCE
+        and fit[1] >= SECAM_IDENT_MIN_CONFIDENCE
+        and bool(field_ident[0]) != bool(fit[0])
+    ):
+        ldd.logger.warning(
+            "SECAM field identification (bottles, confidence %.02f) contradicts "
+            "the line alternation fit (confidence %.02f); trusting the bottles"
+            % (field_ident[1], fit[1])
+        )
 
     if dr_on_even is not None:
         # The record chain's blanking-edge transient sets in slightly before
@@ -2498,15 +2592,20 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
             afc.carrier_mult,
         )
         ldd.logger.debug(
-            "SECAM blanking reference regenerated (%s, fit confidence %s)"
-            % (parity_source, "%.02f" % fit[1] if fit is not None else "n/a")
+            "SECAM blanking reference regenerated (%s, line fit confidence %s, "
+            "field ident confidence %s)"
+            % (
+                parity_source,
+                "%.02f" % fit[1] if fit is not None else "n/a",
+                "%.02f" % field_ident[1] if field_ident is not None else "n/a",
+            )
         )
     else:
         blank_start_px = None
         cleaned = chroma
         ldd.logger.debug(
-            "SECAM blanking left as-is (line ident confidence too low, "
-            "no parity lock)"
+            "SECAM blanking left as-is (line ident confidence too low, no "
+            "field identification signals, no parity lock)"
         )
 
     if dr_on_even is not None or bells_active:

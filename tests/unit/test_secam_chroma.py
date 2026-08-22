@@ -687,6 +687,90 @@ class TestSECAMMethod1Upconversion:
         parity, source = flywheel.resolve(13000, (True, 0.55))
         assert parity is None and source == "unlocked"
 
+    def test_field_ident_bottles_fit(self):
+        from vhsdecode.chroma import (
+            fit_secam_field_ident,
+            SECAM_BOTTLE_MIN_CONFIDENCE,
+        )
+
+        sys_params, _ = _get_m1_params()
+        outlinelen = sys_params["outlinelen"]
+        porch_end = int(10.3e-6 * 17734475.0)
+        rng = np.random.default_rng(7)
+
+        def make(bottles, dr_on_even=True, deviated=True):
+            # Picture rows: low-saturation content around the block centre
+            # at nominal amplitude; vertical interval: carrier-free noise.
+            freq = rng.uniform(4.2e6, 4.45e6, (LINES, outlinelen))
+            env = np.full((LINES, outlinelen), 1.0)
+            freq[:16] = rng.uniform(3.9e6, 4.756e6, (16, outlinelen))
+            env[:16] = 0.03
+            if bottles:
+                # BT.470 field identification: lines 7-15 / 320-328, D'R
+                # rows held at 4.756 MHz, D'B rows at 3.900 MHz, at a
+                # higher amplitude than the picture (the tapes measure
+                # ~1.5-1.9x).
+                for row in range(7, 15):
+                    is_dr = (row % 2 == 0) == dr_on_even
+                    if deviated:
+                        freq[row] = 4.756e6 if is_dr else 3.9e6
+                    else:
+                        freq[row] = 4.33e6
+                    env[row] = 1.7
+            return freq.ravel(), env.ravel()
+
+        for parity in (True, False):
+            fit = fit_secam_field_ident(
+                *make(True, parity), LINES, outlinelen, 16, porch_end
+            )
+            assert fit is not None
+            assert fit[0] == parity
+            assert fit[1] >= SECAM_BOTTLE_MIN_CONFIDENCE
+        # No bottles (carrier-free vertical interval): nothing to fit from,
+        # even though the noise frequencies there are wildly deviated.
+        assert (
+            fit_secam_field_ident(*make(False), LINES, outlinelen, 16, porch_end)
+            is None
+        )
+        # Full-amplitude but undeviated vertical-interval carrier (e.g. a
+        # regenerated rest carrier) is not a field identification signal.
+        assert (
+            fit_secam_field_ident(
+                *make(True, deviated=False), LINES, outlinelen, 16, porch_end
+            )
+            is None
+        )
+
+    def test_parity_flywheel_prefers_field_ident(self):
+        from vhsdecode.chroma import SecamParityFlywheel
+
+        pattern = lambda n, base: bool(base ^ (((n + 1) >> 1) & 1))  # noqa: E731
+        flywheel = SecamParityFlywheel()
+
+        # Unfittable pictures with bottles: the bottles decide and teach.
+        for n in range(4):
+            parity, source = flywheel.resolve(
+                n * 1000, (not pattern(n, True), 0.6), (pattern(n, True), 1.0)
+            )
+            assert source == "bottles"
+            assert parity == pattern(n, True)
+        # Neither available: the flywheel carries the bottle-taught cycle.
+        parity, source = flywheel.resolve(4000, (True, 0.55), None)
+        assert source == "flywheel"
+        assert parity == pattern(4, True)
+        # Bottles outrank a confident but contradicting line fit...
+        parity, source = flywheel.resolve(
+            5000, (not pattern(5, True), 0.95), (pattern(5, True), 1.0)
+        )
+        assert source == "bottles"
+        assert parity == pattern(5, True)
+        # ...and a low-confidence bottle fit defers to the line fit.
+        parity, source = flywheel.resolve(
+            6000, (pattern(6, True), 0.9), (not pattern(6, True), 0.6)
+        )
+        assert source == "measured"
+        assert parity == pattern(6, True)
+
     def test_porch_pair_measurable_with_method1_gates(self):
         sys_params, rf_params = _get_m1_params()
         afc = _make_m1_afc(sys_params, rf_params)

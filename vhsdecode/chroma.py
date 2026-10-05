@@ -1386,9 +1386,36 @@ def _cloche_gd_equalize(hmp, fax, f0u, samp_rate):
     return hmp * np.exp(1j * phi)
 
 
+def _blend_per_line(sig_db, sig_dr, dr_on_even, outwidth, x0=20, x1=60):
+    """Per-line selection between two whole-field signals: D'R lines take
+    sig_dr, D'B lines sig_db (line_is_dr = (n % 2 == 0) == dr_on_even, as in
+    regenerate_secam_blanking). The switch is a raised-cosine crossfade over
+    px x0..x1 of each line, inside sync, where the blanking resynthesis later
+    overwrites anyway."""
+    n = len(sig_db)
+    nlines = (n + outwidth - 1) // outwidth
+    w = np.empty(n)
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(x1 - x0) / float(x1 - x0))
+    prev = None
+    for ln in range(nlines):
+        a = ln * outwidth; b = min(a + outwidth, n)
+        tgt = 1.0 if ((ln % 2 == 0) == bool(dr_on_even)) else 0.0
+        if prev is None or prev == tgt:
+            w[a:b] = tgt
+        else:
+            seg = np.full(b - a, tgt)
+            seg[: min(x0, b - a)] = prev
+            r_end = min(x1, b - a)
+            if r_end > x0:
+                seg[x0:r_end] = prev + (tgt - prev) * ramp[: r_end - x0]
+            w[a:b] = seg
+        prev = tgt
+    return sig_db * (1.0 - w) + sig_dr * w
+
+
 def upconvert_secam_method1(
     chroma, samp_rate, under_bpf, carrier_mult, rest_amplitude,
-    return_envelope=False, apply_bells=True
+    return_envelope=False, apply_bells=True, dr_on_even=None, outwidth=None
 ):
     """Restore the studio SECAM chroma block from a method 1 colour-under
     signal (IEC 60774-1 6.4.1: recorded through a divide-by-4 counter) by
@@ -1406,6 +1433,11 @@ def upconvert_secam_method1(
     (the latter is reused for line identification). With return_envelope the
     band-passed under-carrier envelope is returned as a third element (used
     by regenerate_secam_blanking for local amplitude matching).
+
+    dr_on_even/outwidth (pass 2 only) give the field's line parity so the
+    optional per-component cloche (CHD_AB_UNDER_CLOCHE_PER_COMPONENT=1) can
+    centre the weighting on each line's own rest carrier instead of the
+    fixed BT.470 centre.
 
     apply_bells=False ignores the bell stages (the default-on under-cloche
     and the experimental anti-bell/bell network phase knobs) and produces
@@ -1474,64 +1506,83 @@ def upconvert_secam_method1(
         )
     cloche_mag = None
     if cloche_exp > 0:
-        f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
-        n_cl = sps_fft.next_fast_len(len(filtered))
-        spec = np.fft.rfft(filtered, n=n_cl)
-        fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)
-        dz = float(os.environ.get("CHD_AB_UNDER_CLOCHE_DEADZONE_KHZ", 0)) * 1e3
-        if dz > 0:
-            # Flat within the dead zone around centre (where flat-field
-            # parked deviations live), normal slope beyond: rejects the
-            # further-out splatter beats without compressing modulation
-            # index on low-saturation content.
-            eff = np.maximum(np.abs(fax - f0u) - dz, 0.0)
-            Fu = 2.0 * eff / f0u
-        else:
-            Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
-        g = np.abs((1 + 1.26j * Fu) / (1 + 16j * Fu)) ** cloche_exp
-        floor_db = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_DB", 0))
-        if floor_db > 0:
-            g = np.maximum(g, 10.0 ** (-floor_db / 20.0))
-        floor_lo = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_LO_DB", 0))
-        if floor_lo > 0:
-            # shallower floor below centre: saturated reds and yellows park
-            # the carrier at the low end of the corridor
-            g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
-        cloche_mag = (fax, g)
-        if use_minphase:
-            # Minimum-phase realization of the same magnitude via the
-            # cepstral method: phase is the Hilbert transform of ln|g|,
-            # so magnitude and phase form the causal pair a real network
-            # would have (no symmetric pre-ring, no zero-phase index
-            # compression mismatch).
-            lnmag = np.concatenate([np.log(np.maximum(g, 1e-6)),
-                                    np.log(np.maximum(g, 1e-6))[-2:0:-1]])
-            nfull = len(lnmag)
-            cep = np.fft.ifft(lnmag).real
-            lift = np.zeros(nfull)
-            lift[0] = 1.0
-            lift[1:nfull // 2] = 2.0
-            lift[nfull // 2] = 1.0
-            hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
-            if os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ"):
-                hmp = _cloche_gd_equalize(hmp, fax, f0u, samp_rate)
-            adv_env = os.environ.get("CHD_AB_UNDER_CLOCHE_ADVANCE_US", "auto")
-            if adv_env == "auto":
-                # cancel the bulk group delay: mean GD of the constructed
-                # filter over the deviation corridor, so it adapts to
-                # whatever magnitude the other knobs sculpted
-                ph_mp = np.unwrap(np.angle(hmp))
-                dfreq = fax[1] - fax[0]
-                tau = -np.gradient(ph_mp) / (2.0 * np.pi * dfreq)
-                sel = (fax >= 975e3) & (fax <= 1189.0625e3)
-                adv_s = float(np.mean(tau[sel]))
+        def _apply_cloche(sig, f0u):
+            """Cloche weighting centred on f0u (under-domain Hz); returns
+            (filtered, (fax, magnitude))."""
+            n_cl = sps_fft.next_fast_len(len(sig))
+            spec = np.fft.rfft(sig, n=n_cl)
+            fax = np.fft.rfftfreq(n_cl, 1.0 / samp_rate)
+            dz = float(os.environ.get("CHD_AB_UNDER_CLOCHE_DEADZONE_KHZ", 0)) * 1e3
+            if dz > 0:
+                # Flat within the dead zone around centre (where flat-field
+                # parked deviations live), normal slope beyond: rejects the
+                # further-out splatter beats without compressing modulation
+                # index on low-saturation content.
+                eff = np.maximum(np.abs(fax - f0u) - dz, 0.0)
+                Fu = 2.0 * eff / f0u
             else:
-                adv_s = float(adv_env) * 1e-6
-            if adv_s != 0.0:
-                hmp = hmp * np.exp(2j * np.pi * fax * adv_s)
-            filtered = np.fft.irfft(spec * hmp, n=n_cl)[: len(filtered)]
+                Fu = np.where(fax > 0, fax / f0u - f0u / np.maximum(fax, 1.0), 0.0)
+            g = np.abs((1 + 1.26j * Fu) / (1 + 16j * Fu)) ** cloche_exp
+            floor_db = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_DB", 0))
+            if floor_db > 0:
+                g = np.maximum(g, 10.0 ** (-floor_db / 20.0))
+            floor_lo = float(os.environ.get("CHD_AB_UNDER_CLOCHE_FLOOR_LO_DB", 0))
+            if floor_lo > 0:
+                # shallower floor below centre: saturated reds and yellows park
+                # the carrier at the low end of the corridor
+                g = np.where(fax < f0u, np.maximum(g, 10.0 ** (-floor_lo / 20.0)), g)
+            if use_minphase:
+                # Minimum-phase realization of the same magnitude via the
+                # cepstral method: phase is the Hilbert transform of ln|g|,
+                # so magnitude and phase form the causal pair a real network
+                # would have (no symmetric pre-ring, no zero-phase index
+                # compression mismatch).
+                lnmag = np.concatenate([np.log(np.maximum(g, 1e-6)),
+                                        np.log(np.maximum(g, 1e-6))[-2:0:-1]])
+                nfull = len(lnmag)
+                cep = np.fft.ifft(lnmag).real
+                lift = np.zeros(nfull)
+                lift[0] = 1.0
+                lift[1:nfull // 2] = 2.0
+                lift[nfull // 2] = 1.0
+                hmp = np.exp(np.fft.fft(cep * lift))[: len(g)]
+                if os.environ.get("CHD_AB_UNDER_CLOCHE_GDEQ"):
+                    hmp = _cloche_gd_equalize(hmp, fax, f0u, samp_rate)
+                adv_env = os.environ.get("CHD_AB_UNDER_CLOCHE_ADVANCE_US", "auto")
+                if adv_env == "auto":
+                    # cancel the bulk group delay: mean GD of the constructed
+                    # filter over the deviation corridor, so it adapts to
+                    # whatever magnitude the other knobs sculpted
+                    ph_mp = np.unwrap(np.angle(hmp))
+                    dfreq = fax[1] - fax[0]
+                    tau = -np.gradient(ph_mp) / (2.0 * np.pi * dfreq)
+                    sel = (fax >= 975e3) & (fax <= 1189.0625e3)
+                    adv_s = float(np.mean(tau[sel]))
+                else:
+                    adv_s = float(adv_env) * 1e-6
+                if adv_s != 0.0:
+                    hmp = hmp * np.exp(2j * np.pi * fax * adv_s)
+                out = np.fft.irfft(spec * hmp, n=n_cl)[: len(sig)]
+            else:
+                out = np.fft.irfft(spec * g, n=n_cl)[: len(sig)]
+            return out, (fax, g)
+
+        per_comp = (_env_flag("CHD_AB_UNDER_CLOCHE_PER_COMPONENT", False)
+                    and dr_on_even is not None and outwidth)
+        if per_comp:
+            # Per-component cloche: centre the weighting on each line's own
+            # rest carrier (f_OB/4 on D'B lines, f_OR/4 on D'R lines) instead
+            # of the fixed BT.470 centre, which sits 9 kHz from f_OB/4 but 30
+            # kHz from f_OR/4 and so biases D'R transitions (FM capture toward
+            # the better-passed carrier) while leaving D'B symmetric. A TV has
+            # one fixed cloche; we know every line's component from pass 1.
+            # Two filtered copies, blended per line in the sync region.
+            f_b, cloche_mag = _apply_cloche(filtered, SECAM_FOB / 4.0)
+            f_r, _ = _apply_cloche(filtered, SECAM_FOR / 4.0)
+            filtered = _blend_per_line(f_b, f_r, dr_on_even, outwidth)
         else:
-            filtered = np.fft.irfft(spec * g, n=n_cl)[: len(filtered)]
+            f0u = float(os.environ.get("CHD_AB_UNDER_CLOCHE_F0", SECAM_BELL_F0 / 4.0))
+            filtered, cloche_mag = _apply_cloche(filtered, f0u)
 
     # Analytic signal over the whole field so short-window edge effects don't
     # bias the phase.
@@ -2615,6 +2666,8 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
             field.rf.Filters["FSecamUnder"],
             afc.carrier_mult,
             rest_amplitude,
+            dr_on_even=dr_on_even,
+            outwidth=outwidth,
         )
 
     # Measured advance: the bell stages (min-phase cloche + constant

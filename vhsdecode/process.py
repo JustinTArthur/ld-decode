@@ -1200,6 +1200,12 @@ class VHSRFDecode(ldd.RFDecode):
 
         # Video (luma) main de-emphasis
         filter_deemp = gen_video_main_deemp_fft_params(DP, self.freq_hz, self.blocklen)
+        if os.environ.get("CHD_AB_LUMA_DEEMP_ZEROPHASE"):
+            # R&D: magnitude-only luma de-emphasis (drops the IIR's causal
+            # phase, 1.03 us LF / 0.61 us edge group delay at 40 MHz) from
+            # both FVideo and the FVideo05 sync channel, to test whether
+            # the Y/C offset seen against zero-phase chroma is luma-side.
+            filter_deemp = np.abs(filter_deemp)
 
         if DP.get("video_lpf_supergauss", False) is True:
             filter_video_lpf = gen_video_lpf_supergauss_params(

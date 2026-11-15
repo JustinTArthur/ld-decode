@@ -2630,27 +2630,38 @@ def _process_chroma_secam_method1(field, chroma, linesout, outwidth, burstarea):
         blank_start_px = int(
             field.usectooutpx(field.rf.SysParams["activeVideoUS"][1] - 0.85)
         )
-        cleaned = regenerate_secam_blanking(
-            chroma,
-            envelope,
-            afc.true_samp_rate,
-            linesout,
-            outwidth,
-            blank_start_px,
-            porch_end_px,
-            first_line,
-            dr_on_even,
-            afc.carrier_mult,
-        )
-        ldd.logger.debug(
-            "SECAM blanking reference regenerated (%s, line fit confidence %s, "
-            "field ident confidence %s)"
-            % (
-                parity_source,
-                "%.02f" % fit[1] if fit is not None else "n/a",
-                "%.02f" % field_ident[1] if field_ident is not None else "n/a",
+        if os.environ.get("CHD_AB_NO_BLANKING_REGEN"):
+            # A/B knob: pass the tape's own blanking (record-divider
+            # transient included) into pass 2. blank_start_px stays set
+            # because the measured advance window and the output
+            # resynthesis use it; CHD_AB_NO_OUTPUT_BLANKING is the matching
+            # knob for that stage.
+            cleaned = chroma
+            ldd.logger.debug(
+                "SECAM blanking regeneration disabled (CHD_AB_NO_BLANKING_REGEN)"
             )
-        )
+        else:
+            cleaned = regenerate_secam_blanking(
+                chroma,
+                envelope,
+                afc.true_samp_rate,
+                linesout,
+                outwidth,
+                blank_start_px,
+                porch_end_px,
+                first_line,
+                dr_on_even,
+                afc.carrier_mult,
+            )
+            ldd.logger.debug(
+                "SECAM blanking reference regenerated (%s, line fit confidence "
+                "%s, field ident confidence %s)"
+                % (
+                    parity_source,
+                    "%.02f" % fit[1] if fit is not None else "n/a",
+                    "%.02f" % field_ident[1] if field_ident is not None else "n/a",
+                )
+            )
     else:
         blank_start_px = None
         cleaned = chroma

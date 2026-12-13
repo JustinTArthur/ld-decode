@@ -834,6 +834,10 @@ def _get_phase_sequence(
 TRACK_PRIOR_DECAY = 0.7
 TRACK_PRIOR_MAX = 0.15
 
+# How far the burst combs made with the line above and with the line below may differ,
+# relative to the burst they agree on, before the comb is not used for that line.
+BURST_COMB_MAX_DISAGREEMENT = 0.4
+
 
 @njit(cache=True, nogil=True, fastmath=False)
 def _track_rotation_evidence(
@@ -980,8 +984,18 @@ def _comb_bursts(phase_sequence, burst_samples, burst_sin, burst_cos, fsc):
         if len(previous_samples) != burst_len or len(next_samples) != burst_len:
             continue
 
+        # The comb can be made with either neighbor on its own, and both give the burst
+        # of this line when the three lines belong together. Where they do not, like on
+        # a damaged field or next to a head switch, the bursts cancel each other and
+        # what is left is weak and at the wrong phase, so the line is measured as it is.
+        combed = 2.0 * current_samples - previous_samples - next_samples
+        neighbor_difference = next_samples - previous_samples
+        disagreement = np.dot(neighbor_difference, neighbor_difference)
+        if disagreement > BURST_COMB_MAX_DISAGREEMENT ** 2 * np.dot(combed, combed):
+            continue
+
         # the subcarrier is inverted on every line at the same position on the line
-        combed_samples[idx] = (2.0 * current_samples - previous_samples - next_samples) / 4.0
+        combed_samples[idx] = combed / 4.0
 
     for idx in range(line_count):
         burst = phase_sequence[idx]

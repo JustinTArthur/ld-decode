@@ -431,7 +431,8 @@ def _demod_burst(
     burst_len,
     burst_sin,
     burst_cos,
-    fsc
+    fsc,
+    refine=True
 ):
     # get initial burst measurements
     I = 0.0
@@ -451,10 +452,14 @@ def _demod_burst(
     dc_guess = burst_sum / burst_len
     amp_guess = (2.0 * math.sqrt(I * I + Q * Q)) / burst_len
 
-    # refine burst measurements
-    burst_amplitude, fit_phi, burst_dc, burst_frequency = _tune_burst_measurements(
-        burst, burst_start, amp_guess, phi_guess, dc_guess, fsc
-    )
+    if refine:
+        # refine burst measurements
+        burst_amplitude, fit_phi, burst_dc, burst_frequency = _tune_burst_measurements(
+            burst, burst_start, amp_guess, phi_guess, dc_guess, fsc
+        )
+    else:
+        # coarse measurement only, for bursts that get measured again after combing
+        burst_amplitude, fit_phi, burst_dc, burst_frequency = amp_guess, phi_guess, dc_guess, fsc
 
     # Convert the absolute fitted phase shift (radians) into a fractional sample offset
     phase_sample_offset = (fit_phi % (2.0 * math.pi)) * (2.0 / math.pi)
@@ -478,7 +483,8 @@ def _get_upconverted_burst(
     line_number,
     line_offset,
     outwidth,
-    fsc
+    fsc,
+    burst_samples=None
 ):
     burst_filter_padding = burst_area[0]
     line_start = (line_number - line_offset) * outwidth
@@ -495,9 +501,20 @@ def _get_upconverted_burst(
     filtered = filtered_padded[burst_filter_padding:-burst_filter_padding]
 
     burst_len = len(filtered)
+    # Bursts that are going to be combed across lines only need a coarse measurement here,
+    # the full one is done on the combed burst once the rotation of every line is known.
     burst_results = _demod_burst(
-        filtered, burst_start + burst_filter_padding, burst_len, burst_sin, burst_cos, fsc
+        filtered,
+        burst_start + burst_filter_padding,
+        burst_len,
+        burst_sin,
+        burst_cos,
+        fsc,
+        burst_samples is None,
     )
+
+    if burst_samples is not None:
+        burst_samples[line_number] = (filtered, burst_start + burst_filter_padding)
 
     return BurstInfo(
         line_number,
@@ -671,7 +688,8 @@ def _get_phase_sequence(
     detect_chroma_track_phase,
     rotation_check_start_line,
     track_change_threshold,
-    color_system
+    color_system,
+    burst_samples=None
 ):
     do_phase_rotation_check = (
         detect_chroma_track_phase
@@ -738,7 +756,8 @@ def _get_phase_sequence(
                 linenumber,
                 lineoffset,
                 outwidth,
-                fsc
+                fsc,
+                burst_samples
             )
 
         # check if the track has rotated around the head switching area
@@ -760,7 +779,8 @@ def _get_phase_sequence(
                 linenumber + 1,
                 lineoffset,
                 outwidth,
-                fsc
+                fsc,
+                burst_samples
             )
 
             if color_system == "NTSC":
@@ -807,6 +827,184 @@ def _get_phase_sequence(
     return chroma_rotation_index, phase_sequence
 
 
+# How much of the previous field's track decision carries over as a prior for the next field.
+# The carried amount is capped so that a field with clear evidence of its own always decides
+# for itself: a decoder that starts cold in the middle of a tape (or right after an edit)
+# reaches the same answer as one that has been running, within a field.
+TRACK_PRIOR_DECAY = 0.7
+TRACK_PRIOR_MAX = 0.15
+
+
+@njit(cache=True, nogil=True, fastmath=False)
+def _track_rotation_evidence(
+    chroma,
+    heterodyne,
+    burst_sin,
+    burst_cos,
+    linesout,
+    outwidth,
+    first_sample,
+    window,
+    skip_lines,
+):
+    """
+    Measures which way the color under phase rotates from line to line over a whole field.
+
+    The chroma of the track being read advances by the track's rotation on every line, while
+    the chroma picked up from the neighboring tracks (recorded with the other rotation)
+    advances the other way. Both land in the same band, so on a single line they can not be
+    told apart, only the line to line rotation separates them.
+
+    Each line is mixed up with the unrotated heterodyne, demodulated against the subcarrier,
+    and summed over short windows from the burst to the end of the line (the sum also removes
+    the upper mixing product). The products of every window with the same window on the line
+    above are summed. The angle of that sum is the dominant line to line rotation: +90 degrees
+    per heterodyne phase step.
+
+    The burst window alone is not enough for this. On LP the neighboring tracks are not line
+    aligned, so their active picture overlaps the burst of this track, and with saturated
+    content that crosstalk can be stronger than the burst itself. Over the whole line the
+    track being read always dominates.
+
+    Returns the complex sum and the sum of the magnitudes it was built from.
+    """
+    window_count = (outwidth - 16 - first_sample) // window
+    if window_count < 1 or linesout <= 2 * skip_lines + 1:
+        return 0j, 0.0
+
+    previous_re = np.zeros(window_count, dtype=np.float64)
+    previous_im = np.zeros(window_count, dtype=np.float64)
+    current_re = np.zeros(window_count, dtype=np.float64)
+    current_im = np.zeros(window_count, dtype=np.float64)
+
+    correlation_re = 0.0
+    correlation_im = 0.0
+    magnitude = 0.0
+
+    first_line = skip_lines
+    for line in range(first_line, linesout - skip_lines):
+        sample = line * outwidth + first_sample
+        for w in range(window_count):
+            re = 0.0
+            im = 0.0
+            for _ in range(window):
+                mixed = chroma[sample] * heterodyne[sample]
+                re += mixed * burst_cos[sample]
+                im += mixed * burst_sin[sample]
+                sample += 1
+
+            current_re[w] = re
+            current_im[w] = im
+
+        if line > first_line:
+            for w in range(window_count):
+                # current * conj(previous)
+                correlation_re += current_re[w] * previous_re[w] + current_im[w] * previous_im[w]
+                correlation_im += current_im[w] * previous_re[w] - current_re[w] * previous_im[w]
+                magnitude += math.sqrt(
+                    (current_re[w] * current_re[w] + current_im[w] * current_im[w])
+                    * (previous_re[w] * previous_re[w] + previous_im[w] * previous_im[w])
+                )
+
+        previous_re, current_re = current_re, previous_re
+        previous_im, current_im = current_im, previous_im
+
+    return complex(correlation_re, correlation_im), magnitude
+
+
+def _decide_track_rotation(correlation, magnitude, chroma_rotation, predicted_index, prior):
+    """
+    Picks the rotation index for a field from the measured line to line rotation and
+    the rotation expected from the previous field.
+
+    Returns the rotation index and the confidence in it (0 or more).
+    """
+    other_index = (predicted_index + 1) % 2
+
+    if magnitude > 0:
+        scores = [
+            (correlation * np.exp(-0.5j * np.pi * rotation)).real / magnitude
+            for rotation in chroma_rotation
+        ]
+        # -1 to 1, positive agrees with the predicted rotation
+        evidence = (scores[predicted_index] - scores[other_index]) / 2
+    else:
+        evidence = 0.0
+
+    confidence = prior + evidence
+    if confidence < 0:
+        return other_index, -confidence
+
+    return predicted_index, confidence
+
+
+def _comb_bursts(phase_sequence, burst_samples, burst_sin, burst_cos, fsc):
+    """
+    Re-measures every burst after combing it with the bursts of the lines above and below.
+
+    Crosstalk from the neighboring tracks alternates phase from line to line relative to
+    the burst of the track being read (see _track_rotation_evidence), so it cancels in a
+    line comb, the same way the comb filter on the decoded chroma removes it from the picture.
+    Left in, it pulls the measured burst phase back and forth on alternate lines, which the
+    hsync refinement and the phase correction then apply to the picture.
+
+    This comb only needs the burst windows, which were already mixed up and filtered for
+    the initial measurement.
+    """
+    line_count = len(phase_sequence)
+    combed_samples = [None] * line_count
+
+    for idx in range(line_count):
+        current_burst = phase_sequence[idx]
+        current_samples = burst_samples[current_burst.line_number][0]
+
+        # lines that can not be combed are measured as they are
+        combed_samples[idx] = current_samples
+
+        if idx == 0 or idx == line_count - 1:
+            continue
+
+        previous_burst = phase_sequence[idx - 1]
+        next_burst = phase_sequence[idx + 1]
+
+        # only comb lines that sit inside one track, not across a head switch
+        step_previous = (current_burst.phase_rotation - previous_burst.phase_rotation) % 4
+        step_next = (next_burst.phase_rotation - current_burst.phase_rotation) % 4
+        if step_previous != step_next:
+            continue
+
+        previous_samples = burst_samples[previous_burst.line_number][0]
+        next_samples = burst_samples[next_burst.line_number][0]
+
+        burst_len = len(current_samples)
+        if len(previous_samples) != burst_len or len(next_samples) != burst_len:
+            continue
+
+        # the subcarrier is inverted on every line at the same position on the line
+        combed_samples[idx] = (2.0 * current_samples - previous_samples - next_samples) / 4.0
+
+    for idx in range(line_count):
+        burst = phase_sequence[idx]
+        samples = combed_samples[idx]
+        (
+            burst.center,
+            burst.phase_deg,
+            burst.amplitude,
+            burst.magnitude,
+            burst.dc,
+            burst.frequency,
+            burst.I,
+            burst.Q,
+        ) = _demod_burst(
+            samples,
+            burst_samples[burst.line_number][1],
+            len(samples),
+            burst_sin,
+            burst_cos,
+            fsc,
+        )
+
+
 def get_phase_rotation_sequence(
     chroma,
     chroma_heterodyne,
@@ -825,6 +1023,9 @@ def get_phase_rotation_sequence(
     enable_color_killer,
     prev_burst_detected_line,
     color_system,
+    color_under_carrier=None,
+    prev_track_confidence=None,
+    comb_bursts=True,
 ):
     # Detects the correct color-under heterodyne starting phase and rotation direction
     # Additional for NTSC, this function calculates the color burst average for burst-locked TBC later on
@@ -835,6 +1036,42 @@ def get_phase_rotation_sequence(
     burst_magnitude_threshold = 2.5e4
 
     end = linesout + lineoffset
+
+    # NTSC formats where the two tracks rotate the color under phase differently:
+    # the track is decided from the line to line rotation of the whole field before the
+    # bursts are measured, and the bursts are combed across lines afterwards.
+    rotation_from_field = (
+        color_system == "NTSC"
+        and bool(chroma_rotation)
+        and chroma_heterodyne is not None
+        and color_under_carrier
+        and (chroma_rotation[0] - chroma_rotation[1]) % 4 != 0
+    )
+    track_confidence = None
+    burst_samples = {} if rotation_from_field and comb_bursts else None
+
+    if rotation_from_field:
+        predicted_index = chroma_rotation_index if chroma_rotation_index is not None else 0
+        prior = 0.0
+        if prev_track_confidence is not None:
+            prior = min(prev_track_confidence * TRACK_PRIOR_DECAY, TRACK_PRIOR_MAX)
+
+        # two cycles of the color under carrier
+        window = max(8, int(round(8.0 * fsc / color_under_carrier)))
+        correlation, magnitude = _track_rotation_evidence(
+            chroma,
+            chroma_heterodyne[0],
+            burst_sin,
+            burst_cos,
+            linesout,
+            outwidth,
+            burstarea[0],
+            window,
+            burst_check_skip_lines,
+        )
+        chroma_rotation_index, track_confidence = _decide_track_rotation(
+            correlation, magnitude, chroma_rotation, predicted_index, prior
+        )
 
     chroma_rotation_index, phase_sequence = _get_phase_sequence(
         chroma,
@@ -852,14 +1089,21 @@ def get_phase_rotation_sequence(
         detect_chroma_track_phase,
         rotation_check_start_line,
         track_change_threshold,
-        color_system
+        color_system,
+        burst_samples
     )
+
+    if burst_samples is not None:
+        _comb_bursts(phase_sequence, burst_samples, burst_sin, burst_cos, fsc)
 
     burst_check_start = burst_check_skip_lines
     burst_check_end = end - burst_check_skip_lines
     burst_detected_line = 0 # color enabled by default
 
-    if chroma_rotation:
+    if rotation_from_field:
+        # already decided above
+        flip_track_phase = False
+    elif chroma_rotation:
         # detect relative phase difference between lines
         delta_0 = 0
         delta_90 = 0
@@ -969,7 +1213,7 @@ def get_phase_rotation_sequence(
     even_burst_phase_avg = np.degrees(np.arctan2(even_Q_total, even_I_total)) % 360
     odd_burst_phase_avg = np.degrees(np.arctan2(odd_Q_total, odd_I_total)) % 360
 
-    return chroma_rotation_index, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg
+    return chroma_rotation_index, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg, track_confidence
 
 
 @njit(cache=False, nogil=True, fastmath=False)
@@ -1170,6 +1414,8 @@ def decode_chroma_phase_rotation(
     disable_tracking_cafc=False,
     chroma_rotation=None,
     detect_chroma_track_phase=False,
+    track_phase=None,
+    prev_track_confidence=None,
 ):
     chroma, _, _ = ldd.Field.downscale(field, channel="demod_burst")
 
@@ -1198,12 +1444,12 @@ def decode_chroma_phase_rotation(
     if field.prevfield is not None:
         prev_burst_detected_line = field.prevfield.burst_detected_line
 
-    track_phase, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg = get_phase_rotation_sequence(
+    track_phase, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg, track_confidence = get_phase_rotation_sequence(
         chroma,
         chroma_heterodyne,
         field.rf.Filters["FChromaFinal"],
         chroma_rotation,
-        field.rf.track_phase, # index for chroma rotation, and static if there is no chroma rotation
+        track_phase, # index for chroma rotation, and static if there is no chroma rotation
         lineoffset,
         linesout,
         outwidth,
@@ -1216,9 +1462,12 @@ def decode_chroma_phase_rotation(
         field.rf.options.enable_color_killer,
         prev_burst_detected_line,
         field.rf.color_system,
+        field.rf.DecoderParams.get("color_under_carrier", None),
+        prev_track_confidence,
+        not field.rf.options.disable_burst_comb,
     )
 
-    return track_phase, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg
+    return track_phase, phase_sequence, burst_detected_line, burst_magnitude_avg, burst_phase_avg, even_burst_phase_avg, odd_burst_phase_avg, track_confidence
 
 
 def measure_secam_under_carrier_offset(

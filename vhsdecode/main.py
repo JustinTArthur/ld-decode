@@ -357,6 +357,14 @@ def main(args=None, use_gui=False):
         help="Disables using the color burst phase to refine hsync.",
     )
     chroma_group.add_argument(
+        "--dbc",
+        "--disable_burst_comb",
+        dest="disable_burst_comb",
+        action="store_true",
+        default=False,
+        help="Disables combing the color burst with the lines above and below before measuring it. The comb removes crosstalk from the neighboring tracks, which is strongest on LP/EP recordings. (currently only applicable to NTSC)",
+    )
+    chroma_group.add_argument(
         "--secam_servo_passes",
         dest="secam_servo_passes",
         type=int,
@@ -651,6 +659,7 @@ def main(args=None, use_gui=False):
     rf_options["detect_chroma_track_phase"] = args.detect_chroma_track_phase
     rf_options["enable_color_killer"] = args.enable_color_killer
     rf_options["disable_burst_hsync"] = args.disable_burst_hsync
+    rf_options["disable_burst_comb"] = args.disable_burst_comb
     rf_options["disable_phase_correction"] = args.disable_phase_correction
     rf_options["secam_carrier_servo"] = args.secam_servo_passes >= 1
     rf_options["secam_lo_trim"] = args.secam_lo_trim

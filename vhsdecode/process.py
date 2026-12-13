@@ -778,6 +778,7 @@ class VHSRFDecode(ldd.RFDecode):
                 "enable_color_killer",
                 "disable_burst_hsync",
                 "disable_phase_correction",
+                "disable_burst_comb",
                 "secam_carrier_servo",
             ],
         )(
@@ -826,6 +827,7 @@ class VHSRFDecode(ldd.RFDecode):
             # it just injects sub-pixel jitter into both planes.
             rf_options.get("disable_burst_hsync", False) or is_secam(system),
             rf_options.get("disable_phase_correction", False),
+            rf_options.get("disable_burst_comb", False),
             rf_options.get("secam_carrier_servo", True),
         )
 

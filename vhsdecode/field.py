@@ -1123,19 +1123,38 @@ class FieldShared:
 
     def lock_to_burst(self):
         self.chroma_tbc_buffer = None
+
+        if self._track_prior is None:
+            # The track this field is expected to start on, and how sure the previous field was.
+            # Taken from the previous field rather than the decoder so that decoding a field
+            # again (or locking it more than once) starts from the same place every time.
+            # Kept on the field as the reference to the previous field is dropped later on.
+            prev_track_state = getattr(self.prevfield, "track_state", None)
+            if prev_track_state is not None:
+                self._track_prior = prev_track_state
+            else:
+                # first field, or the previous field was not usable
+                self._track_prior = (self.rf.track_phase, None)
+
         (
-            self.rf.track_phase,
+            track_phase,
             self.phase_sequence,
             self.burst_detected_line,
             self.burst_magnitude_avg,
             self.burst_phase_avg,
             self.even_burst_phase_avg,
             self.odd_burst_phase_avg,
+            track_confidence,
         ) = decode_chroma_phase_rotation(
             self,
             chroma_rotation=self.rf.DecoderParams.get("chroma_rotation", None),
             detect_chroma_track_phase=self.rf.options.detect_chroma_track_phase,
+            track_phase=self._track_prior[0],
+            prev_track_confidence=self._track_prior[1],
         )
+        # only set for the formats that decide the track with a confidence
+        self.track_state = (track_phase, track_confidence) if track_confidence is not None else None
+        self.rf.track_phase = track_phase
         self.track_phase = self.rf.track_phase
         self.track_phase_set = True
 
@@ -2147,6 +2166,8 @@ class FieldPALShared(FieldShared, ldd.FieldPAL):
         super(FieldPALShared, self).__init__(*args, **kwargs)
         self.track_phase = self.rf.track_phase
         self.track_phase_set = False
+        self.track_state = None
+        self._track_prior = None
         self.ire0_backporch = (96, 160)
         self.burst_detected_line = 0
         self.fsc_ratio = self.rf.SysParams["outfreq"] / self.rf.SysParams["fsc_mhz"]
@@ -2236,6 +2257,8 @@ class FieldNTSCShared(FieldShared, ldd.FieldNTSC):
         super(FieldNTSCShared, self).__init__(*args, **kwargs)
         self.track_phase = self.rf.track_phase
         self.track_phase_set = False
+        self.track_state = None
+        self._track_prior = None
         self.fieldPhaseID = None
         self.ire0_backporch = (74, 124)
         self.burst_detected_line = 0

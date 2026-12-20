@@ -489,7 +489,7 @@ def get_line0_fallback(
                             or _first_field_confidence > first_field_confidence
                         ):
                             first_field = _first_field
-                            first_field_confidence = first_field_confidence
+                            first_field_confidence = _first_field_confidence
                         line_0 = filtered_pulses[j].start
                         break
         i += 1
@@ -592,7 +592,7 @@ def get_line0_fallback(
                             or _first_field_confidence > first_field_confidence
                         ):
                             first_field = _first_field
-                            first_field_confidence = first_field_confidence
+                            first_field_confidence = _first_field_confidence
                         line_0 = filtered_pulses[j].start
                         break
         i += 1
@@ -659,10 +659,12 @@ def get_line0_fallback(
                         or _first_field_confidence > first_field_confidence
                     ):
                         first_field_confidence = _first_field_confidence
+                        # Half a line from the last line sync to the first
+                        # equalising pulse: the other field from the case above.
                         if frame_lines == 625:
-                            first_field = 0
-                        else:
                             first_field = 1
+                        else:
+                            first_field = 0
                     line_0 = filtered_pulses[i].start
                 if DEBUG_PRINT:
                     print(
@@ -730,7 +732,7 @@ def get_line0_fallback(
                         if frame_lines == 625:
                             first_field = 0
                         else:
-                            _first_field = 1
+                            first_field = 1
                         first_field_confidence = 20
                     line_0 = filtered_pulses[i - 1].start
                 elif (
@@ -740,9 +742,9 @@ def get_line0_fallback(
                 ):
                     if line_0 != filtered_pulses[i].start or 20 > first_field_confidence:
                         if frame_lines == 625:
-                            first_field = 0
-                        else:
                             first_field = 1
+                        else:
+                            first_field = 0
                         first_field_confidence = 20
                     line_0 = filtered_pulses[i].start
                 if DEBUG_PRINT:
